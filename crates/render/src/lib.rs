@@ -630,9 +630,17 @@ pub fn picture_size(b64: &str) -> Option<(u32, u32)> {
 }
 
 /// The pixel size a base64 picture is drawn from, `None` when a layout draws a placeholder instead.
-/// Decodes the whole image, as drawing it does: [`picture_size`] reads only the header.
+/// Decodes the whole image, as drawing it does, or finds the copy drawing it decoded:
+/// [`picture_size`] reads only the header.
 pub fn picture_drawn_size(b64: &str) -> Option<(u32, u32)> {
-    picture::decode(b64).map(|pm| (pm.width(), pm.height()))
+    picture::decoded(b64).map(|pm| (pm.width(), pm.height()))
+}
+
+/// Lets go the decoded pictures the calling thread keeps for layouts and map graphics, up to
+/// the cache's budget: for when the project they were drawn for is gone. One drawn again is
+/// decoded again, once.
+pub fn forget_decoded_pictures() {
+    picture::forget_decoded();
 }
 
 pub use picture::{MARKER_PIXELS, MARKER_PIXELS_SIDE, MarkerRefusal, RUN_MARKER_BYTES, RUN_MARKER_PIXELS, SVG_DEPTH, SVG_XML_NODES};
@@ -1024,14 +1032,15 @@ impl Ctx<'_> {
         out
     }
 
-    /// A polygon ring on the globe. Hidden vertices are moved radially onto the horizon circle at
-    /// their own bearing, so the hidden part of the ring runs along the limb in its true order and
-    /// encloses no area; a ring that is wholly hidden is skipped.
-    fn globe_ring(&self, g: &Globe, pb: &mut PathBuilder, ring: &[Coord]) {
+    /// A polygon ring on the globe, as it is filled and as its labels read it. Hidden vertices
+    /// are moved radially onto the horizon circle at their own bearing, so the hidden part of the
+    /// ring runs along the limb in its true order and encloses no area; empty for a ring that is
+    /// wholly hidden or has fewer than three places.
+    fn globe_ring_vectors(g: &Globe, ring: &[Coord]) -> Vec<V3> {
         let vs = Self::globe_vectors(g, ring);
         let h = g.horizon();
         if vs.len() < 3 || vs.iter().all(|v| v[2] <= h) {
-            return;
+            return Vec::new();
         }
         let r = (1.0 - h * h).sqrt();
         let limb = |v: V3| {
@@ -1070,6 +1079,12 @@ impl Ctx<'_> {
         {
             out.extend(g.horizon_arc(last, first));
         }
+        out
+    }
+
+    /// A polygon ring's path on the globe ([`Self::globe_ring_vectors`]).
+    fn globe_ring(&self, g: &Globe, pb: &mut PathBuilder, ring: &[Coord]) {
+        let out = Self::globe_ring_vectors(g, ring);
         for (i, v) in out.iter().enumerate() {
             let (x, y) = self.vpx(g, *v);
             if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
@@ -5427,8 +5442,14 @@ fn render_frame(
                     water: lake_light.as_deref(),
                 };
                 // Read in place: the part in view, at the level the view needs.
-                let address = rl.path.as_deref().filter(|_| rl.reads_in_place());
-                let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address {
+                let address = rl.path.as_deref().filter(|_| rl.reads_in_place()).map(|a| {
+                    if layer.anonymous || rl.anonymous {
+                        std::borrow::Cow::Owned(rustgis_tiles::s3::anonymous_once(a))
+                    } else {
+                        std::borrow::Cow::Borrowed(a)
+                    }
+                });
+                let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address.as_deref() {
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
                     // read): shown, and said with the tile errors.
                     Some(a) => match raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light) {
@@ -6217,7 +6238,7 @@ fn render_frame(
                     let Some(c) = g.label_point() else { continue };
                     // Where the label point is on the screen, `None` when it is out of view (or
                     // behind the globe): then only a line labelled along it can be, on its
-                    // stretch in view.
+                    // stretch in view, or a polygon placed inside, in its part in view.
                     let point = if globe.is_some() || ctx.cull.contains(c) {
                         ctx.screen(c)
                     } else if offset_reach > 0.0 {
@@ -6226,8 +6247,13 @@ fn render_frame(
                     } else {
                         None
                     };
-                    let extent_in_view =
-                        || globe.is_some() || ctx.cull.intersects(&extents.get(row).copied().unwrap_or_else(|| g.extent()));
+                    let extent_in_view = || {
+                        let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
+                        match &globe {
+                            Some(globe) => globe.may_see(&e),
+                            None => ctx.cull.intersects(&e),
+                        }
+                    };
                     let fid = layer.dataset.features.get(row).map(|f| f.id);
                     // (Its class's clause read only for a feature with a label moved.)
                     let moved_here = || {
@@ -6235,10 +6261,8 @@ fn render_frame(
                             && fid.is_some_and(|id| labels.in_order().any(|c| c.moved_to(id).is_some()))
                             && classes.classes_of(ds_ptr, row).any(|(_, c)| moved_to(c, fid).is_some())
                     };
-                    // (A polygon with its label point behind the globe is behind it too.)
                     let reaches_view = || {
-                        ((any_along && matches!(g, Geometry::Line(_)))
-                            || (any_inside && globe.is_none() && matches!(g, Geometry::Polygon(_))))
+                        ((any_along && matches!(g, Geometry::Line(_))) || (any_inside && matches!(g, Geometry::Polygon(_))))
                             && extent_in_view()
                     };
                     if point.is_none() && !reaches_view() && !moved_here() {
@@ -16172,6 +16196,7 @@ mod tests {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         l.line_strokes = vec![stroke(green, 3.0)];
         // 0.3° is about 22 px from the centre at this resolution.

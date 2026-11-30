@@ -5,7 +5,7 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::Drawn;
-use rustgis_engine::map::layout::{Element, ElementKind, Layout, LegendFit, MAX_LEGEND_COLUMNS};
+use rustgis_engine::map::layout::{Element, ElementKind, Layout, LegendFit, LegendSizes, MAX_LEGEND_COLUMNS};
 use rustgis_engine::render::layout::{class_row_labels, has_class_rows, legend_lists, legend_place};
 use serde_json::{Value, json};
 
@@ -22,6 +22,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         fit,
         show_layer_names,
         show_counts,
+        sizes,
         ..
     } = &e.kind
     else {
@@ -108,6 +109,21 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         update(app, json!({"showCounts": counts}));
     }
     ui.end_row();
+    let input_label = ui.label(tl!("Sizes"));
+    let current = sizes.kept();
+    egui::ComboBox::from_id_salt(("legend_sizes", id))
+        .selected_text(tl!(current.label()))
+        .show_ui(ui, |ui| {
+            for v in LegendSizes::ALL {
+                if ui.selectable_label(current == v, tl!(v.label())).clicked() && current != v {
+                    update(app, json!({"sizes": v.code()}));
+                }
+            }
+        })
+        .response
+        .labelled_by(input_label.id)
+        .on_hover_text(tl!("How a point layer's marker sizes are drawn: a row each, or one inside another on a common base"));
+    ui.end_row();
     // Its names' and labels' points; the title, rows and swatches follow (#2581).
     if let Some(pt) = text_size_row(ui, tl!("Text size"), drag_key("textSize"), *text_size) {
         update(app, json!({"textSize": pt}));
@@ -166,8 +182,8 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
         let unlisted: Vec<&String> = layer_order.iter().filter(|x| on_map(x) && !names.iter().any(|n| n.eq_ignore_ascii_case(x))).collect();
         // What a row or button asks for, sent once the map is no longer read.
         let mut change = None;
-        // With none to list, still there to drop the legend's own order.
-        if !names.is_empty() || !layer_order.is_empty() {
+        // With none to list, still there to reset the legend's own order or the names left out.
+        if !names.is_empty() || !layer_order.is_empty() || !kept.is_empty() {
             ui.add_space(4.0);
             let open = !exclude.is_empty() || !layer_order.is_empty();
             // By layout too, as element ids repeat: the section's rows, scroll and open classes

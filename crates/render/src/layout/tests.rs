@@ -1658,6 +1658,7 @@ fn frame_coverage_leaves_out_layers_that_only_outline() {
         class_fills: [("a".to_string(), vec![rustgis_map::fills::FillLayer::default()])].into(),
         other_fills: Vec::new(),
         expression: None,
+        keep_order: false,
     };
     assert!(!only_outlines(l), "No Fill's symbols leave a class's stacked fill drawn");
     l.no_fill = Some(rustgis_map::NoFill::Override);
@@ -1722,6 +1723,7 @@ fn frame_coverage_leaves_out_one_colour_fills_beside_classes() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let beside_classes = count(&mut map);
@@ -1753,6 +1755,7 @@ fn frame_coverage_leaves_out_one_colour_fills_beside_classes() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let drawn = |map: &mut Map, judged: (f64, f64)| {
@@ -1790,6 +1793,7 @@ fn a_legends_rows_go_into_columns() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let opts = || LegendOptions {
@@ -1886,6 +1890,7 @@ fn classed_point_map(classes: Vec<(String, rustgis_map::Symbol)>, small: rustgis
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     })
 }
@@ -2005,6 +2010,7 @@ fn point_rows_map(n: usize, symbol_size: Option<f64>) -> Map {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     map
@@ -2737,6 +2743,7 @@ fn a_legend_shows_a_layers_label() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let labels =
@@ -2831,6 +2838,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     // How far down the legend draws, in pixels.
@@ -4690,7 +4698,9 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
     };
     let source_scale = (1..400).map(|i| f64::from(i) * 1e6).find(|&s| disc(s) < 0.5 * sw - 3.0).unwrap();
     assert!(disc(source_scale) > 0.5 * sh + 2.0, "a disc {:.1} mm across", 2.0 * disc(source_scale));
-    let (at, scale) = (center, 2.0 * source_scale);
+    // About 1:604,000,000, what this locator drew when a frame stopped at the view's coarsest zoom
+    // (#3362): the rim gap below is measured in pixels of this disc.
+    let (at, scale) = (center, 1.9 * source_scale);
     let mut l = Layout::new("Layout", 100.0, 100.0);
     let source = l.add("Main", (55.0, 70.0, sw, sh), frame(center, source_scale, None));
     l.add("Locator", (5.0, 5.0, 50.0, 50.0), frame(at, scale, Some(source)));
@@ -6184,7 +6194,7 @@ const PINNED_LEGEND_MEASURES: [u64; 18] = [
     0x0de9_b39c_7273_61da, // 14: no-data rows, two columns
     0x6de4_4bc0_7e82_51cc, // 15: across the right edge
     0xbf3a_eef4_592a_7206, // 16: shorter than its title
-    0x7249_b531_f330_3a30, // 17: nothing to list
+    0x4ad5_1f0c_6756_5855, // 17: nothing to list, zero heights canonicalized
     0x18ef_3e69_73a3_50c9, // 18: what the frame draws, no-data asked
 ];
 
@@ -6237,12 +6247,92 @@ fn legends_draw_as_before() {
         };
         let sizes =
             legend_sizes_with_no_data_mm(&mut maps[0], scale, *all_classes, *hide_other, (*show_no_data, *text_size), (exclude, labels));
-        // The first three only: these are the column counts main measures.
-        said.push_str(&format!("{:?}\n", sizes.map(|s| [s[0], s[1], s[2]])));
+        // The first three only: these are the column counts main measures. Adding positive zero
+        // canonicalizes signed zero, which empty sums/maxima can give different signs on different
+        // architectures, without rounding any other dimension or changing the drawing pins.
+        let sizes = sizes.map(|s| [s[0], s[1], s[2]].map(|(w, h)| (w + 0.0, h + 0.0)));
+        if page == 17 {
+            assert_eq!(sizes, Some([(0.0, 0.0); 3]), "the empty legend has no rows");
+        }
+        said.push_str(&format!("{sizes:?}\n"));
         measured.push((format!("page {page}"), fnv_bytes(said.as_bytes())));
     }
     let mut wrong = crate::layout::pin_mismatches("drawing", &drawn, &PINNED_LEGEND_PIXELS);
     wrong.extend(crate::layout::pin_mismatches("measures", &measured, &PINNED_LEGEND_MEASURES));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// How [`pictures_draw_as_before`]'s pages drew before pictures remembered their file, in the
+/// built-in face, page by page: each page of [`crate::layout::picture_pin_pages`] at 96 dpi, pages
+/// 1 and 4 at 300 dpi after it; then a map graphic's picture twice.
+#[cfg(not(target_arch = "wasm32"))]
+const PINNED_PICTURE_PIXELS: [u64; 15] = [
+    0x9fa9_ca57_1c69_af27, // 1: the PNG in a wider box, 96 dpi
+    0x5752_b48f_072b_54d4, // 1: 300 dpi
+    0x7b3e_df0e_9fd1_f709, // 2: the PNG in a taller box
+    0x2def_df1a_abf3_c4ac, // 3: the JPEG
+    0x3440_95a3_d3dc_fb42, // 4: an empty image, a grey box with its word, 96 dpi
+    0xb771_eb09_bba9_f366, // 4: 300 dpi
+    0x3440_95a3_d3dc_fb42, // 5: not an image (page 4's: the same grey box in the same box)
+    0x3440_95a3_d3dc_fb42, // 6: declared too large (page 4's, as page 5)
+    0xd777_e3ef_447b_0fa6, // 7: an empty image in a box smaller than its word
+    0xe553_615c_19b6_2150, // 8: the PNG on a background
+    0xfa6f_1910_01a5_a96b, // 9: a hidden empty picture beside the PNG
+    0x6af5_c5c4_f5ee_41fa, // 10: the PNG across the page's right edge
+    0x418c_7184_49ad_1074, // 11: the PNG in a box about two pixels by one
+    0xebae_b1dc_c19e_9c2a, // a map graphic's PNG
+    0x6275_1960_a4b9_de0d, // a map graphic's JPEG at half opacity
+];
+
+/// A picture draws exactly as main drew it, page by page ([`crate::layout::picture_pin_pages`]):
+/// every page at 96 dpi, and pages 1 (a PNG in a wider box) and 4 (an empty image's grey box and
+/// its word) at 300 dpi too, which holds the scaling of the image and of the grey box's outline and
+/// word with the resolution: thirteen drawings. Then a map graphic's picture as a map draws it
+/// (`picture::draw`, which keeps decoded pictures as a layout's are): the PNG stretched over 60
+/// x 30 pixels, and the JPEG at half opacity over 20 x 40. In a process of its own, told to use the
+/// built-in face before any text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pictures_draw_as_before() {
+    if std::env::var_os("RUSTGIS_PICTURE_PIN_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "layout::tests::pictures_draw_as_before", "--nocapture"])
+            .env("RUSTGIS_PICTURE_PIN_CHILD", "1")
+            .env("RUSTGIS_BUILTIN_FONTS", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the test didn't run in the child process");
+        return;
+    }
+    let info = PageInfo::default();
+    let mut drawn = Vec::new();
+    for (i, (l, mut maps)) in crate::layout::picture_pin_pages().into_iter().enumerate() {
+        let page = i + 1;
+        // Pages 4 to 7 hold no picture that draws: their grey box is what is pinned.
+        let draws = l
+            .elements
+            .iter()
+            .any(|e| e.visible && matches!(&e.kind, ElementKind::Picture { image, .. } if crate::picture::decode(image).is_some()));
+        assert_eq!(draws, !(4..=7).contains(&page), "page {page}");
+        for dpi in if page == 1 || page == 4 { &[96.0, 300.0][..] } else { &[96.0][..] } {
+            let pm = render(&l, &mut maps, *dpi, &info).unwrap();
+            drawn.push((format!("page {page} at {dpi} dpi"), fnv(std::slice::from_ref(&pm))));
+        }
+    }
+    for (name, image, (w, h), opacity) in [
+        ("a map graphic's PNG", crate::layout::PIN_PNG, (60.0, 30.0), 1.0),
+        ("a map graphic's JPEG at half opacity", crate::layout::PIN_JPEG, (20.0, 40.0), 0.5),
+    ] {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+        let mut ds = Dataset::new("Graphics", GeometryType::Point, vec![Field::new("image", FieldType::Text)]);
+        ds.push(None, vec![Value::Text(image.into())]);
+        let mut pm = Pixmap::new(80, 50).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| crate::picture::draw(c, &ds, 0, (10.0, 5.0, 10.0 + w, 5.0 + h), opacity));
+        drawn.push((name.to_string(), fnv(std::slice::from_ref(&pm))));
+    }
+    let wrong = crate::layout::pin_mismatches("drawing", &drawn, &PINNED_PICTURE_PIXELS);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -7422,6 +7512,7 @@ fn a_legend_draws_a_point_as_the_map_does() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     let got = point_legend(&map);
@@ -7905,6 +7996,7 @@ fn a_legend_draws_a_polygons_stacked_fills() {
             class_fills: [("a".to_string(), vec![hatch(black, 3.0)])].into_iter().collect(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     let pm = point_legend(&map);
@@ -8088,6 +8180,7 @@ fn a_legend_draws_a_class_with_its_own_marks() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     let got = point_legend(&map);
@@ -8238,6 +8331,7 @@ fn a_class_row_takes_the_wide_column_in_a_legends_size() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     // The layer's name over the class: a row of 15 and one of 48, 6 + 48 + 6 before its label.

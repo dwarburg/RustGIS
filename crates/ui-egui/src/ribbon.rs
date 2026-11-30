@@ -4106,21 +4106,31 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Start-up", |ui| start_project_menu(app, ui));
     group(ui, "Datum Grids", |ui| {
-        let mut on = app.ui.download_grids;
-        // The browser keeps what it downloads for the session; a computer, in a folder.
-        let tip = if cfg!(target_arch = "wasm32") {
-            tl!(
-                "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use for this session when this is off."
-            )
-        } else {
-            tl!(
-                "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use when this is off: to stop using them, delete the datum-grids folder in RustGIS's app data and start RustGIS again (grids installed for PROJ are still used)."
-            )
-        };
-        let resp = ui.checkbox(&mut on, tl!("Download Datum Grids")).on_hover_text(tip);
-        if resp.clicked() {
-            let _ = app.run("ui.datumGrids", json!({"on": on}));
-        }
+        col(ui, |ui| {
+            let mut on = app.ui.download_grids;
+            // The browser keeps what it downloads for the session; a computer, in a folder.
+            let tip = if cfg!(target_arch = "wasm32") {
+                tl!(
+                    "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use for this session when this is off."
+                )
+            } else {
+                tl!(
+                    "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use when this is off: to stop using them, delete the datum-grids folder in RustGIS's app data and start RustGIS again (grids installed for PROJ are still used)."
+                )
+            };
+            let resp = ui.checkbox(&mut on, tl!("Download Datum Grids")).on_hover_text(tip);
+            if resp.clicked() {
+                let _ = app.run("ui.datumGrids", json!({"on": on}));
+            }
+            let (done, total, bytes, active) = rustgis_engine::grids::progress();
+            if active {
+                ui.small(crate::i18n::fmt(
+                    "{done} of {total} · {size}",
+                    &[("done", &done.to_string()), ("total", &total.to_string()), ("size", &rustgis_engine::grids::size_text(bytes))],
+                ));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        });
     });
     group(ui, "Map Tiles", |ui| {
         let mut on = app.ui.sharp_tiles;
@@ -4574,6 +4584,12 @@ impl RasterMaskForm {
     }
 }
 
+/// Where [`raster_mask_form`] keeps the draft of layer `layer` on map `map` (its
+/// `instance_id`): a layer's id is its map's own, so another map's layer of that id has its own.
+fn raster_mask_form_id(map: u64, layer: u32) -> egui::Id {
+    egui::Id::unique(("raster_mask_form", map, layer))
+}
+
 /// The form [`raster_mask_form`] shows, with the layer's mask it started from: the one `kept`
 /// from the last frame while the layer's raster mask `mask` is still that one, else one from
 /// `mask` (or a new one on `raster`), so an undo or another command shows in it.
@@ -4599,7 +4615,7 @@ pub(crate) fn raster_mask_form(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgi
         ui.label(egui::RichText::new(tl!("Add a raster to mask by its values.")).small().weak());
         return;
     }
-    let id = egui::Id::unique(("raster_mask_form", layer.id));
+    let id = raster_mask_form_id(app.session.map().instance_id(), layer.id);
     let kept = ui.data(|d| d.get_temp::<(RasterMaskForm, Option<ValueMask>)>(id));
     let (mut f, started) = raster_mask_draft(kept, layer.raster_mask.as_ref(), &rasters[0]);
     ui.label(egui::RichText::new(tl!("Where a raster's values are in a range:")).small().weak());
@@ -5979,6 +5995,9 @@ mod tests {
     /// again from the mask when an undo or another command changes it (#3147).
     #[test]
     fn the_raster_mask_form_starts_again_when_the_layers_mask_changes() {
+        // Layer ids are a map's own: the same id on two maps keeps two drafts.
+        assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(2, 7));
+        assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(1, 8));
         let m = |min| ValueMask { raster: "Slope".into(), min: Some(min), max: None, inside: true, feather: 5.0 };
         let (mut typed, started) = raster_mask_draft(None, Some(&m(25.0)), "Slope");
         assert_eq!((typed.min.as_str(), typed.feather.as_str()), ("25", "5"));

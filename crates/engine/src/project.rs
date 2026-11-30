@@ -128,6 +128,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-subtitle",
     "layout-legend-nested-sizes",
     "layout-legend-order",
+    "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -137,6 +138,7 @@ pub const CAPABILITIES: &[&str] = &[
     "svg-markers",
     "label-duplicates",
     "layer-raster-mask",
+    "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
     "layout-text-statistics",
@@ -1805,6 +1807,11 @@ impl Project {
                         src.error = Some(error);
                     }
                 }
+                // The raster reads as its layer does: the flag isn't saved with the raster, so it
+                // is mirrored before any read below, not only for those read in place.
+                if let Some(rl) = &mut l.raster {
+                    rl.anonymous |= l.anonymous;
+                }
                 // Read in place, read together below.
                 if let Some(rl) = &mut l.raster
                     && rl.data.is_none()
@@ -2204,7 +2211,9 @@ pub(crate) fn read_in_place(m: &mut Map) {
         .iter_mut()
         .filter_map(|l| {
             let name = l.name.clone();
+            let anon = l.anonymous;
             let rl = l.raster.as_mut()?;
+            rl.anonymous |= anon;
             (rl.in_place && rl.error.is_none() && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed))
                 .then_some((name, rl))
         })
