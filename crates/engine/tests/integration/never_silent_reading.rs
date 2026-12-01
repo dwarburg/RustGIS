@@ -667,8 +667,15 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         case(
             "GeoPackage: a height",
             "a.gpkg",
-            gpkg(fixture_dir, false),
-            gpkg(fixture_dir, true),
+            gpkg(fixture_dir, Dims::Xy),
+            gpkg(fixture_dir, Dims::Xyz),
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
+        case(
+            "GeoPackage: a measure",
+            "a.gpkg",
+            gpkg(fixture_dir, Dims::Xy),
+            gpkg(fixture_dir, Dims::Xym),
             Expect::Classified(LossCode::DroppedZm, "Z or M"),
         ),
         case(
@@ -764,11 +771,28 @@ fn citygml(z: i32) -> String {
     )
 }
 
+/// The coordinates of [`gpkg`]'s point: x and y, with a height or a measure.
+#[derive(Clone, Copy, PartialEq)]
+enum Dims {
+    Xy,
+    Xyz,
+    Xym,
+}
+
 /// An independently encoded ISO WKB point in a minimal GeoPackage. Do not use the 2D
-/// RustGIS exporter: it cannot produce the height whose loss this pair exercises.
-fn gpkg(dir: &std::path::Path, z: bool) -> Vec<u8> {
+/// RustGIS exporter: it cannot produce the height or measure whose loss these pairs exercise.
+fn gpkg(dir: &std::path::Path, dims: Dims) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
-    let path = dir.join(if z { "xyz.gpkg" } else { "xy.gpkg" });
+    let (file, wkb_type, z, m) = match dims {
+        Dims::Xy => ("xy.gpkg", 1u32, 0, 0),
+        Dims::Xyz => ("xyz.gpkg", 1001, 1, 0),
+        Dims::Xym => ("xym.gpkg", 2001, 0, 1),
+    };
+    let path = dir.join(file);
+    // The clean file serves two pairs, so a second build starts afresh.
+    if path.exists() {
+        std::fs::remove_file(&path).unwrap();
+    }
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
         "PRAGMA application_id = 1196444487;
@@ -779,15 +803,15 @@ fn gpkg(dir: &std::path::Path, z: bool) -> Vec<u8> {
          CREATE TABLE gpkg_geometry_columns (table_name TEXT, column_name TEXT, geometry_type_name TEXT, srs_id INTEGER, z TINYINT, m TINYINT);
          CREATE TABLE points (fid INTEGER PRIMARY KEY, geom BLOB);"
     ).unwrap();
-    c.execute("INSERT INTO gpkg_geometry_columns VALUES ('points', 'geom', 'POINT', 4326, ?1, 0)", [i32::from(z)]).unwrap();
+    c.execute("INSERT INTO gpkg_geometry_columns VALUES ('points', 'geom', 'POINT', 4326, ?1, ?2)", [z, m]).unwrap();
     let mut blob = b"GP\x00\x01".to_vec();
     blob.extend(4326i32.to_le_bytes());
-    blob.push(1); // Little-endian WKB, Point or PointZ.
-    blob.extend(if z { 1001u32 } else { 1u32 }.to_le_bytes());
+    blob.push(1); // Little-endian WKB: Point, Point Z or Point M.
+    blob.extend(wkb_type.to_le_bytes());
     blob.extend(1.0f64.to_le_bytes());
     blob.extend(2.0f64.to_le_bytes());
-    if z {
-        blob.extend(3.0f64.to_le_bytes());
+    if dims != Dims::Xy {
+        blob.extend(3.0f64.to_le_bytes()); // The height or the measure.
     }
     c.execute("INSERT INTO points VALUES (1, ?1)", [&blob]).unwrap();
     c.close().unwrap();

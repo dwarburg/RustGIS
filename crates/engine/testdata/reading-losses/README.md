@@ -211,7 +211,7 @@ but not covered here, not necessarily a known bug. CRS assumptions remain separa
 | MapInfo MIF/MID | Unreadable object, arc, short part/ring | Other geometry and attribute conversion |
 | OSM PBF | Missing member/node, unclosed/outside inner ring | Other relations, attributes; native coordinates are XY |
 | Feature-service PBF (distinct sniffed PBF parser) | Point Z and M, separately | Other geometries/dimensions, geometry members, attributes |
-| GeoPackage / FlatGeobuf / GeoParquet / FileGDB (distinct readers) | Z in each | M, members/parts/curves where supported, attributes |
+| GeoPackage / FlatGeobuf / GeoParquet / FileGDB (distinct readers) | Z in each, GeoPackage M | M in the others, members/parts/curves where supported, attributes |
 | LAS/LAZ | None in this paired corpus | Sampling, dimensions/attributes; geometry members/holes inapplicable |
 | XLSX | WKT Z/members, error-valued attribute | M, other geometry, dates/formulas/names/encoding |
 | ODS / XLS (distinct workbook parsers) | WKT Z/members in each | M, other geometry, dates/errors/names/encoding |
