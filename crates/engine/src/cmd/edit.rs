@@ -28,7 +28,8 @@ pub fn commands() -> Vec<C> {
         C::new("edit.addFeature", "Create Feature", "Edit › Features", add_feature).inputs(super::design::new_feature_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
-        C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection),
+        C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection_or_table)
+            .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number] (with "table": the row numbers to delete, numbered from 0 as the read-rows tool's _row)}"#),
         C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any, "classStyle"?: bool (a layer text field: ensure the applied class has a Unique Values colour rule, in the same undoable transaction)}"#),
@@ -927,7 +928,16 @@ fn decimal_text(t: &str) -> Option<(Value, Cut)> {
     })
 }
 
-fn delete(s: &mut Session, _: &Json) -> CmdResult {
+fn delete(s: &mut Session, p: &Json) -> CmdResult {
+    if let Some(result) = land_table_edit(s, p, "edit.delete") {
+        return result;
+    }
+    if p.get("table").is_some_and(|t| !t.is_null()) {
+        return delete_rows(s, p);
+    }
+    if p.get("rows").is_some_and(|r| !r.is_null()) {
+        return Err("rows are deleted from a standalone table (\"table\"); a layer's selected features are deleted without rows".into());
+    }
     let mut n = 0;
     let mut removed: Vec<(u32, Vec<super::design::Change>)> = Vec::new();
     for l in &mut s.map_mut().layers {
@@ -951,6 +961,42 @@ fn delete(s: &mut Session, _: &Json) -> CmdResult {
         super::design::apply(s, id, changes)?;
     }
     s.notify(format!("Deleted {n} features"), false);
+    Ok(json!({"deleted": n}))
+}
+
+/// `edit.delete` with `"table"`: deletes the `"rows"` of a standalone table, while editing is on.
+/// A table's selection is the attribute table's own, so the rows to delete come with the call.
+/// A row named twice is deleted once; a row the table doesn't have refuses the whole call, and
+/// nothing is deleted. Runs on the desktop table worker ([`table_ahead`]): the rows to keep are
+/// marked with progress and Cancel, then removed in one pass that can't be interrupted.
+fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
+    let t = write_target(s, p)?;
+    let Target::Table(_) = t else { return Err("rows are deleted from a standalone table (\"table\")".into()) };
+    editing_on(s)?;
+    let rows = p.get("rows").and_then(Json::as_array).ok_or("rows is required: the row numbers to delete, such as [0, 3]")?;
+    let ds = data_mut(s, t)?;
+    let len = ds.features.len();
+    let mut doomed = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row.as_u64().and_then(|r| usize::try_from(r).ok()) {
+            Some(r) if r < len => doomed.push(r),
+            _ => return Err(format!("the table has no row {row} (it has {len}, numbered from 0); nothing was deleted")),
+        }
+    }
+    doomed.sort_unstable();
+    doomed.dedup();
+    let n = doomed.len();
+    if n > 0 {
+        rustgis_data::progress::begin(len);
+        let mut keep = vec![true; len];
+        for (i, k) in keep.iter_mut().enumerate() {
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            *k = doomed.binary_search(&i).is_err();
+        }
+        let mut kept = keep.into_iter();
+        ds.features.retain_rows(|_| kept.next().unwrap_or(true));
+    }
+    s.notify(format!("Deleted {n} rows"), false);
     Ok(json!({"deleted": n}))
 }
 
@@ -1831,6 +1877,7 @@ pub(crate) const TABLE_EDITS: &[(&str, &str, fn(&mut Session, &Json) -> CmdResul
     ("edit.deleteField", "Delete Field", delete_field),
     ("edit.convertField", "Convert Field", convert_field),
     ("edit.calculateField", "Calculate Field", calculate_field),
+    ("edit.delete", "Delete Rows", delete),
 ];
 
 /// The registered command and progress label for a table write. Layer invocations keep their

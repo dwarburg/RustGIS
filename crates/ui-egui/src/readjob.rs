@@ -2173,6 +2173,7 @@ mod tests {
             ("edit.deleteField", json!({"table": "records", "field": "day"})),
             ("edit.convertField", json!({"table": "records", "field": "day", "type": "date"})),
             ("edit.calculateField", json!({"table": "records", "field": "n", "expression": "n + 1"})),
+            ("edit.delete", json!({"table": "records", "rows": [0]})),
         ] {
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n,day\n1,2026-01-01\n2,2026-01-02\n"})).unwrap();
@@ -2256,6 +2257,7 @@ mod tests {
             ("edit.setValue", json!({"table": "records", "row": 0, "field": "n", "value": 9})),
             ("edit.addFeature", json!({"table": "records", "attributes": {"n": 3}})),
             ("edit.calculateField", json!({"table": "records", "field": "n", "expression": "n + 1"})),
+            ("edit.delete", json!({"table": "records", "rows": [1]})),
         ] {
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n\n1\n2\n"})).unwrap();
@@ -2294,6 +2296,7 @@ mod tests {
             ("edit.deleteField", json!({"table": "records", "field": "day"}), false),
             ("edit.convertField", json!({"table": "records", "field": "day", "type": "date"}), false),
             ("edit.calculateField", json!({"table": "records", "field": "n", "expression": "n / 2"}), true),
+            ("edit.delete", json!({"table": "records", "rows": [1, 0]}), true),
         ] {
             let (mut app, mut expected) = (fixture(), fixture());
             for app in [&mut app, &mut expected] {

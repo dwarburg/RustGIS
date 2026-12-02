@@ -1135,9 +1135,12 @@ fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: boo
 
 /// Whether Select All's key is left alone, with `pane` in use: while text is typed or a text field
 /// has the focus (`in_text`: the key selects its text), and where there are no features to select
-/// (a layout, Model Designer, a standalone table's view).
+/// (a layout, Model Designer, an attribute table showing neither a layer nor a standalone table).
 fn select_all_left_alone(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
-    in_text || app.session.active_layout.is_some() || app.mb.shown() || (pane == Pane::Table && app.session.table_layer.is_none())
+    in_text
+        || app.session.active_layout.is_some()
+        || app.mb.shown()
+        || (pane == Pane::Table && app.session.table_layer.is_none() && app.session.table_standalone.is_none())
 }
 
 /// Whether command `id` acts on what a click picks (the layer, the tab, the features). A frame
@@ -1240,6 +1243,25 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && let Some(layer) = app.session.table_layer
         {
             let _ = app.run("select.all", json!({"layer": layer}));
+            continue;
+        }
+        // In a standalone table's view, Select All selects its rows and Delete deletes them, never
+        // the features selected on the map. Its selection is the view's own.
+        if pane == Pane::Table && id == "select.all" && p.get("layer").is_none() && crate::table::select_all_shown_table(app) {
+            continue;
+        }
+        if pane == Pane::Table
+            && id == "edit.delete"
+            && let Some((table, rows)) = crate::table::shown_table_selection(app)
+        {
+            let params = json!({"table": table, "rows": rows});
+            let why = if rows.is_empty() { Some("nothing is selected") } else { app.session.why_blocked("edit.delete", &params) };
+            match why {
+                Some(why) => cannot_run(app, tl_raw!("Delete"), tl_raw!(why)),
+                None => {
+                    let _ = app.run_by_user("edit.delete", params);
+                }
+            }
             continue;
         }
         // On the tabs, and in a layout, Rename (F2) is for the map or layout in view, as a

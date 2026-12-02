@@ -975,6 +975,70 @@ fn a_standalone_table_is_edited_with_the_edit_commands() {
     assert_eq!((serde_json::to_value(&s.project.tables).unwrap(), s.undo_depth()), before);
 }
 
+/// `edit.delete` with a table deletes the rows it names, once each, in one Undo step, leaving the
+/// map's selected features alone; without a table it still deletes the layers' selection. Rows
+/// the table doesn't have, rows without a table, editing turned off, and a table that isn't there
+/// are refused, deleting nothing.
+#[test]
+fn a_standalone_tables_rows_are_deleted_by_number() {
+    let mut s = world();
+    s.run(
+        "layer.addDataText",
+        &json!({"fileName": "sites.csv", "text": "id,street\n1,Champ de Mars\n2,Rue Cler\n3,Quai Branly\n4,Avenue Rapp\n"}),
+    )
+    .unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.active_layer = None;
+    let cities = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().id;
+    s.run("select.rows", &json!({"layer": cities, "rows": [0, 1]})).unwrap();
+    let layers = serde_json::to_value(&s.map().layers).unwrap();
+    let ids = |s: &Session| -> Vec<String> {
+        let t = &s.project.tables[0].dataset;
+        (0..t.features.len()).map(|r| t.value(r, 0).to_string()).collect()
+    };
+    let depth = s.undo_depth();
+    let mark = s.notice_mark();
+    let answer = s.run("edit.delete", &json!({"table": "sites", "rows": [2, 0, 2]})).unwrap();
+    assert_eq!(answer, json!({"deleted": 2}));
+    assert_eq!(ids(&s), ["2", "4"]);
+    assert!(s.notices_since(mark).iter().any(|n| n.text == "Deleted 2 rows"));
+    assert_eq!(s.undo_depth(), depth + 1);
+    assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), layers, "the map's selection is left alone");
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+    // No rows named deletes nothing.
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": []})).unwrap(), json!({"deleted": 0}));
+
+    // Refused, and nothing changes.
+    let before = (serde_json::to_value(&s.project.tables).unwrap(), serde_json::to_value(&s.map().layers).unwrap());
+    for p in [
+        json!({"table": "sites", "rows": [1, 4]}),
+        json!({"table": "sites", "rows": [-1]}),
+        json!({"table": "sites", "rows": ["1"]}),
+        json!({"table": "sites", "rows": [4_294_967_296u64]}),
+        json!({"table": "sites"}),
+        json!({"table": "nope", "rows": [0]}),
+        json!({"table": "sites", "layer": "Cities", "rows": [0]}),
+        json!({"rows": [0]}),
+    ] {
+        assert!(s.run("edit.delete", &p).is_err(), "{p}");
+        assert_eq!((serde_json::to_value(&s.project.tables).unwrap(), serde_json::to_value(&s.map().layers).unwrap()), before, "{p}");
+    }
+    let err = s.run("edit.delete", &json!({"table": "sites", "rows": [7]})).unwrap_err();
+    assert!(err.contains("no row 7") && err.contains("nothing was deleted"), "{err}");
+    s.run("edit.enable", &json!({"on": false})).unwrap();
+    let err = s.run("edit.delete", &json!({"table": "sites", "rows": [0]})).unwrap_err();
+    assert!(err.contains("editing is turned off"), "{err}");
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+
+    // Without a table, the layers' selected features go, as before; the table stays.
+    let n = s.map().layer(cities).unwrap().dataset.features.len();
+    assert_eq!(s.run("edit.delete", &Value::Null).unwrap(), json!({"deleted": 2}));
+    assert_eq!(s.map().layer(cities).unwrap().dataset.features.len(), n - 2);
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+}
+
 #[test]
 fn a_saved_selection_is_read_in_range_in_order_and_once() {
     // A selection edited by hand: a row repeated, out of order, and one past the layer's end.
