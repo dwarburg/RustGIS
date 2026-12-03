@@ -64,7 +64,7 @@ pub(crate) struct Chat {
     /// The system's text field that was open as the extension was turned off: what it still sends
     /// is not taken, and said once.
     retired: Option<String>,
-    /// The approval "Allow such actions for this conversation" is ticked for.
+    /// The approval "Don't ask again for exactly this action" is ticked for.
     always: Option<Asking>,
     /// The approval card in sight, and when it came: its buttons take taps only after
     /// [`SETTLE`], so a tap meant for what was there before lands on nothing.
@@ -238,6 +238,7 @@ pub(crate) fn strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 assistant::stop(app);
             }
             let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TARGET), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Show the Assistant")));
             let mut job = egui::text::LayoutJob::simple_singleline(doing(app), egui::FontId::proportional(14.0), t.text);
             job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(0.0));
             let galley = ui.painter().layout_job(job);
@@ -264,7 +265,7 @@ fn doing(app: &RustGisApp) -> String {
     let last = messages.iter().rev().take_while(|e| !matches!(e, Entry::User(_))).find(|e| matches!(e, Entry::Tool { .. }));
     match last {
         Some(Entry::Tool { name, summary, error, .. }) if app.assistant.waiting() => {
-            let step = format!("{} {}", if *error { "✗" } else { "✓" }, plain(app, name, summary));
+            let step = format!("{} {}", if *error { "✗" } else { "✓" }, assistant::plain_call(app, name, summary));
             i18n::fmt("{step} · thinking…", &[("step", &step)])
         }
         _ if app.assistant.waiting() => tl!("Thinking…").to_string(),
@@ -274,42 +275,6 @@ fn doing(app: &RustGisApp) -> String {
             _ => tl!("Working…").to_string(),
         },
     }
-}
-
-/// A tool call in plain words: the command's name, or what the tool does. In logical order: the
-/// caller puts the line it goes into in display form once.
-fn plain(app: &RustGisApp, name: &str, summary: &str) -> String {
-    // A subagent's calls are marked as its.
-    let (mark, summary) = match summary.strip_prefix("↳ ") {
-        Some(rest) => ("↳ ", rest),
-        None => ("", summary),
-    };
-    let first = summary.split_whitespace().next().unwrap_or_default();
-    let words = match name {
-        "run_command" => match app.session.registry.get(first) {
-            // Without the dots of a label that opens a dialog: here it ran.
-            Some(spec) => tl_raw!(spec.label).trim_end_matches('…').to_string(),
-            None => first.to_string(),
-        },
-        "run_tool" => {
-            let args: serde_json::Value = summary.split_once(' ').and_then(|(_, json)| serde_json::from_str(json).ok()).unwrap_or_default();
-            match args.get("tool").and_then(serde_json::Value::as_str) {
-                Some(tool) => i18n::fmt_raw("Ran the tool {tool}", &[("tool", tool)]),
-                None => tl_raw!("Ran a tool").to_string(),
-            }
-        }
-        "list_layers" => tl_raw!("Looked at the layers").to_string(),
-        "view_map" => tl_raw!("Looked at the map").to_string(),
-        "search_commands" => tl_raw!("Looked for a command").to_string(),
-        "search_tools" => tl_raw!("Looked for a tool").to_string(),
-        "describe_tool" => tl_raw!("Read about a tool").to_string(),
-        "read_features" => tl_raw!("Read features").to_string(),
-        "search_docs" | "read_doc" => tl_raw!("Read the user guide").to_string(),
-        "load_skill" => tl_raw!("Loaded a skill").to_string(),
-        "delegate" => tl_raw!("Handed a task to a subagent").to_string(),
-        _ => summary.chars().take(60).collect(),
-    };
-    format!("{mark}{words}")
 }
 
 /// The sheet: its heading, then the provider's settings until one is set up (or while they are
@@ -359,7 +324,7 @@ fn heading(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, set_
                 state.settings = !settings;
             }
         }
-        if has_chat && !settings && icon_button(ui, t, "delete", tl!("New conversation")) {
+        if has_chat && !settings && icon_button(ui, t, "new", tl!("New conversation")) {
             assistant::new_conversation(app);
         }
     });
@@ -413,48 +378,21 @@ fn conversation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat)
 fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     if app.assistant.messages().is_empty() && !app.assistant.waiting() {
         let hint = tl!(
-            "Ask about the map, or tell the Assistant what to do with it. It runs RustGIS's commands for you; every change it makes can be undone."
+            "Ask about the map, or tell the Assistant what to do with it. It runs RustGIS's commands for you. Changes to the project can be undone; files it writes can't."
         );
         ui.label(RichText::new(hint).size(15.0).color(t.text_dim));
         return;
     }
-    for (i, e) in app.assistant.messages().iter().enumerate() {
-        match e {
-            // A message of pictures alone: its notes say them.
-            Entry::User(text) if text.is_empty() => {}
-            Entry::User(text) => {
-                ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    egui::Frame::NONE.fill(t.selection).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() * 0.85);
-                        ui.add(egui::Label::new(RichText::new(text).size(15.0).color(t.text)).halign(Align::LEFT));
-                    });
-                });
-                ui.add_space(4.0);
-            }
-            Entry::Assistant(text) => {
-                assistant::reply(ui, text, t);
-                ui.add_space(4.0);
-            }
-            Entry::Tool { name, summary, result, error } => {
-                let (mark, ink) = if *error { ("✗", t.red) } else { ("✓", t.green) };
-                let head = RichText::new(i18n::display(&format!("{mark} {}", plain(app, name, summary)))).size(14.0).color(ink);
-                egui::CollapsingHeader::new(head).id_salt(("touch_assistant_tool", i)).show(ui, |ui| {
-                    ui.label(RichText::new(summary).monospace().small());
-                    let shown: String = result.chars().take(2000).collect();
-                    ui.label(RichText::new(&shown).monospace().small().color(t.text_dim));
-                    let left = result.chars().count().saturating_sub(2000);
-                    if left > 0 {
-                        let more = i18n::fmt("… and {n} more characters.", &[("n", &left.to_string())]);
-                        ui.label(RichText::new(more).small().italics().color(t.text_dim));
-                    }
-                });
-            }
-            Entry::Error(e) => assistant::error(ui, e, t),
-            Entry::Note(n) => {
-                ui.label(RichText::new(i18n::note(n)).size(13.0).italics().color(t.text_dim));
-            }
+    for line in assistant::lines(app) {
+        match line {
+            assistant::Line::Entry(i, e) => entry(app, ui, t, i, e),
+            assistant::Line::Steps(steps) => shared_steps(app, ui, t, &steps),
         }
+    }
+    if !app.assistant.busy()
+        && let Some(line) = app.assistant.usage_line()
+    {
+        ui.label(RichText::new(line).size(13.0).color(t.text_dim));
     }
     if app.assistant.waiting() {
         match app.assistant.preview() {
@@ -472,8 +410,67 @@ fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// One entry of the conversation, `i` its place in it.
+fn entry(app: &RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, e: &Entry) {
+    match e {
+        // A message of pictures alone: its notes say them.
+        Entry::User(text) if text.is_empty() => {}
+        Entry::User(text) => {
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                egui::Frame::NONE.fill(t.selection).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width() * 0.85);
+                    ui.add(egui::Label::new(RichText::new(text).size(15.0).color(t.text)).halign(Align::LEFT));
+                });
+            });
+            ui.add_space(4.0);
+        }
+        Entry::Assistant(text) => {
+            assistant::reply(ui, text, t);
+            ui.add_space(4.0);
+        }
+        Entry::Tool { name, summary, result, error } => {
+            let (mark, ink) = if *error { ("✗", t.red) } else { ("✓", t.green) };
+            let head = RichText::new(i18n::display(&format!("{mark} {}", assistant::plain_call(app, name, summary)))).size(14.0).color(ink);
+            egui::CollapsingHeader::new(head).id_salt(("touch_assistant_tool", i)).show(ui, |ui| {
+                ui.label(RichText::new(summary).monospace().small());
+                let shown: String = result.chars().take(2000).collect();
+                ui.label(RichText::new(&shown).monospace().small().color(t.text_dim));
+                let left = result.chars().count().saturating_sub(2000);
+                if left > 0 {
+                    let more = i18n::fmt("… and {n} more characters.", &[("n", &left.to_string())]);
+                    ui.label(RichText::new(more).small().italics().color(t.text_dim));
+                }
+            });
+        }
+        Entry::Error(e) => assistant::error(ui, e, t),
+        Entry::Note(n) => {
+            ui.label(RichText::new(i18n::note(n)).size(13.0).italics().color(t.text_dim));
+        }
+    }
+}
+
+/// The line calls share, which opens to a line for each.
+fn shared_steps(app: &RustGisApp, ui: &mut Ui, t: &Tokens, steps: &assistant::Steps<'_>) {
+    // Wrapped, so the counts are never cut off.
+    let room = (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(0.0);
+    let head = egui::WidgetText::from(RichText::new(assistant::steps_line(app, steps)).size(14.0).color(t.text_dim)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        room,
+        egui::TextStyle::Button,
+    );
+    // By the first call's place, which stays as more join.
+    let first = steps.calls.first().map(|(i, _)| *i);
+    egui::CollapsingHeader::new(head).id_salt(("touch_assistant_steps", first)).show(ui, |ui| {
+        for (i, e) in &steps.calls {
+            entry(app, ui, t, *i, e);
+        }
+    });
+}
+
 /// The approval waiting, as a card: what would run, Stop, Decline and Allow a finger's height,
-/// and "Allow such actions for this conversation" where the action may be. `room` is the sheet's
+/// and "Don't ask again for exactly this action" where the action may be. `room` is the sheet's
 /// body: the details scroll in what the card's other rows leave of it.
 ///
 /// Its widgets are its approval's own, and take taps only once it has been in sight a moment: a
@@ -505,7 +502,7 @@ fn card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, approva
                 }
                 let width = ui.available_width();
                 let mut always = approval.can_always && state.always.as_ref() == Some(&approval.asked);
-                if approval.can_always && toggle_chip(ui, t, tl!("Allow such actions for this conversation"), width, always) && settled {
+                if approval.can_always && toggle_chip(ui, t, tl!("Don't ask again for exactly this action"), width, always) && settled {
                     always = !always;
                     state.always = always.then(|| approval.asked.clone());
                 }
@@ -676,6 +673,14 @@ fn settings_form(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat
                     cfg.openrouter_private = !cfg.openrouter_private;
                 }
             }
+        }
+        let tokens = assistant::showing_tokens(app);
+        if toggle_chip(ui, t, tl!("Show the tokens each message uses"), ui.available_width(), tokens) {
+            assistant::show_tokens(app, !tokens);
+        }
+        let every = assistant::showing_every_step(app);
+        if toggle_chip(ui, t, tl!("Show every step"), ui.available_width(), every) {
+            assistant::show_every_step(app, !every);
         }
         label(ui, t, tl!("Pause long runs after this many steps"));
         let after = cfg.pause_after();
@@ -1070,7 +1075,7 @@ mod tests {
         let before = i18n::current();
         i18n::set_current(i18n::Lang::from_code("fa").unwrap());
         let logical = tl_raw!("Add PostGIS Layer").to_string();
-        let words = plain(&held.app, "run_command", "pg.addLayer {}");
+        let words = assistant::plain_call(&held.app, "run_command", "pg.addLayer {}");
         let line = |step: &str| i18n::fmt("{step} · thinking…", &[("step", step)]);
         let (once, twice) = (line(&format!("✓ {words}")), line(&format!("✓ {}", i18n::display(&words))));
         i18n::set_current(before);
@@ -1112,6 +1117,36 @@ mod tests {
         held.frame(Vec::new());
         assert!(held.app.assistant.messages().iter().any(|e| matches!(e, Entry::User(t) if t == "Label the cities")));
         assert_eq!(held.app.assistant.input, "", "Enter sent it, adding no line");
+    }
+
+    /// The sheet's calls made in a row share a line, as the desktop's do, until every step is
+    /// asked for.
+    #[test]
+    fn calls_in_a_row_share_a_line_on_the_sheet() {
+        let mut held = Held::new();
+        provider(&mut held, "custom", "test");
+        let step = |id| command(id, "map.zoomIn", json!({}));
+        answering(&mut held, vec![step("a"), step("b"), say("Done zooming.")]);
+        raise(&held.ctx, Height::Full);
+        held.app.assistant.input = "Zoom in".into();
+        let send = held.find("Send").unwrap().center();
+        held.touch(&[send]);
+        for _ in 0..3 {
+            held.frame(Vec::new());
+        }
+        assert!(held.find("Done zooming.").is_some());
+        assert!(held.find("✓ Fixed Zoom In").is_none());
+        let line = held.find("Worked through 2 actions").expect("one line for both").center();
+        held.touch(&[line]);
+        // Opening it takes a few frames.
+        for _ in 0..6 {
+            held.frame(Vec::new());
+        }
+        assert!(held.find("✓ Fixed Zoom In").is_some());
+        assistant::show_every_step(&mut held.app, true);
+        held.frame(Vec::new());
+        assert!(held.find("Worked through 2 actions").is_none());
+        assert!(held.find("✓ Fixed Zoom In").is_some());
     }
 
     #[test]

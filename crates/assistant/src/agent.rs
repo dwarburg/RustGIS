@@ -39,6 +39,10 @@ all the main assistant sees. Don't ask questions; where something is unclear, ma
 /// This is not a whole-conversation/run allowance; [`Config::pause_after`] separately pauses a user run.
 pub const MAX_RETRIES: u32 = 3;
 
+/// What an [`Entry::Tool`] holds as its result when the user declined the call: it is marked as
+/// failed, and this tells it from one that was tried.
+pub const DECLINED: &str = "Declined";
+
 /// What the caller does next.
 #[derive(Debug, PartialEq)]
 pub enum Step {
@@ -167,6 +171,9 @@ pub struct Agent {
     allowed: Vec<String>,
     /// The agents on this computer the model may delegate to ([`acp`]).
     harnesses: Vec<&'static acp::AgentSpec>,
+    /// The tokens this message's requests took, subagents' included; agent threads on this
+    /// computer bill their own ([`Agent::usage`]).
+    usage: provider::Usage,
     /// A subagent's model requests: what was left of its parent's for this message, if those are
     /// limited. The main assistant's limit is its settings' ([`Config::pause_after`]).
     budget: Option<u32>,
@@ -254,6 +261,7 @@ impl Agent {
             threads_started: 0,
             delegations: Vec::new(),
             reports: Vec::new(),
+            usage: provider::Usage::default(),
             budget: None,
             paused: false,
             failures: HashMap::new(),
@@ -342,7 +350,11 @@ impl Agent {
                     }
                     waiting.push_str(&message)
                 }
-                _ => a.turns.push(Turn::User(message, Vec::new())),
+                _ => {
+                    a.turns.push(Turn::User(message, Vec::new()));
+                    // A turn of its own counts afresh; joining a message still waiting adds to it.
+                    a.usage = provider::Usage::default();
+                }
             }
             // A report goes on with the run it belongs to: its steps and failures still count.
             a.retries = 0;
@@ -475,6 +487,16 @@ impl Agent {
         Scope::assistant(self.conversation, self.live.clone())
     }
 
+    /// The tokens the last message's requests took so far, as the provider counts them. `None` when
+    /// it doesn't say.
+    pub fn usage(&self) -> Option<provider::Usage> {
+        let mut usage = self.usage;
+        if let Some(child) = &self.child {
+            usage.add(child.usage);
+        }
+        (usage.input > 0 || usage.output > 0).then_some(usage)
+    }
+
     /// Whether the run paused and can go on ([`Agent::resume`]).
     pub fn can_continue(&self) -> bool {
         // The next request answers the results waiting for the model, or their summary when the
@@ -523,6 +545,7 @@ impl Agent {
         self.turns.clear();
         self.transcript.clear();
         self.state = State::Idle;
+        self.usage = provider::Usage::default();
         self.begin_run();
         self.last_context.clear();
         self.always.clear();
@@ -621,7 +644,11 @@ impl Agent {
                     )));
                 }
             }
-            _ => self.turns.push(Turn::User(message, pictures)),
+            _ => {
+                self.turns.push(Turn::User(message, pictures));
+                // A turn of its own counts afresh; joining one still waiting adds to its count.
+                self.usage = provider::Usage::default();
+            }
         }
         self.begin_run();
         self.retries = 0;
@@ -729,6 +756,8 @@ impl Agent {
                 return Step::Done;
             }
             a.retries = 0;
+            // What came before is summarised: the next message's count starts with the summary's.
+            a.usage = provider::Usage::default();
             a.summarise(a.turns.len(), false)
         })
     }
@@ -858,6 +887,10 @@ impl Agent {
         }
         self.preview = None;
         let parsed = resp.as_ref().map_err(Clone::clone).and_then(|r| provider::parse_reply(self.config.api(), r));
+        // A request that failed may still have been charged for, without saying how much.
+        if parsed.is_err() {
+            self.usage.partial = true;
+        }
         if self.config.provider == "openrouter"
             && matches!(&parsed, Err(e) if e.status == Some(404) && {
                 let detail = e.detail.to_ascii_lowercase();
@@ -870,6 +903,11 @@ impl Agent {
         }
         // A model that doesn't read images refuses them every time (some servers with a 500):
         // asked again at once without them, not retried as an outage.
+        // Counted before any retry: a reply retried may still have been charged for. One that
+        // doesn't say is noted, so the total isn't taken for the whole.
+        if let Ok(reply) = &parsed {
+            self.usage.add(reply.usage.unwrap_or(provider::Usage { partial: true, ..Default::default() }));
+        }
         let images_refused = matches!(&parsed, Err(e) if self.sent_images_to.as_ref().is_some_and(|to| !self.no_images.contains(to))
             && provider::refuses_images(e));
         if self.retries < MAX_RETRIES
@@ -1061,7 +1099,7 @@ impl Agent {
         } else {
             ("The user declined this action. Don't retry it; ask what they'd like instead.".to_string(), true, Vec::new())
         };
-        let shown = if allow { content.clone() } else { "Declined".to_string() };
+        let shown = if allow { content.clone() } else { DECLINED.to_string() };
         let key = (call.name.clone(), call.args.to_string());
         self.record(call, content, shown, error, images);
         // The user declining it isn't the call failing.
@@ -1204,6 +1242,7 @@ impl Agent {
         let Some(child) = self.child.take() else { return Step::Done };
         // Its steps count against this message's budget; its "always" approvals stay.
         self.steps = self.steps.saturating_add(child.steps);
+        self.usage.add(child.usage);
         for key in &child.always {
             if self.always.contains(key) {
                 continue;
@@ -1326,10 +1365,16 @@ impl Agent {
         if !self.busy() {
             return;
         }
+        // A request stopped on its way may have been charged for without saying.
+        if matches!(self.state, State::Waiting | State::Compacting { .. }) {
+            self.usage.partial = true;
+        }
         if let Some(child) = self.child.as_mut() {
             child.stop();
             self.show_child();
-            self.child = None;
+            if let Some(child) = self.child.take() {
+                self.usage.add(child.usage);
+            }
         }
         self.halt(Entry::Note(Note::new("Stopped.")), "Stopped by the user.", "Stopped by the user.");
     }
@@ -1360,6 +1405,8 @@ impl Agent {
                     .map(|s| s.to_string())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_default();
+                // What the reply took may not have been counted before it failed.
+                self.usage.partial = true;
                 self.halt(
                     Entry::Error(INTERNAL_ERROR.into()),
                     "Not run: RustGIS ran into an internal error before this call.",
@@ -1379,7 +1426,9 @@ impl Agent {
     fn halt(&mut self, why: Entry, queued: &str, interrupted: &str) {
         self.live.0.store(false, Ordering::SeqCst);
         self.pending_policy = None;
-        self.child = None;
+        if let Some(child) = self.child.take() {
+            self.usage.add(child.usage);
+        }
         self.retrying_summary = None;
         self.retries = 0;
         self.preview = None;

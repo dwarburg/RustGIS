@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 
 use crate::{Project, Session, sample};
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/export_own_source.rs"]
+mod export_own_source;
 #[path = "tests/formats_out.rs"]
 mod formats_out;
 #[path = "tests/graphics_frames.rs"]
@@ -151,6 +154,8 @@ mod layout_chart_notices;
 
 #[path = "tests/layout_credits.rs"]
 mod layout_credits;
+#[path = "tests/map_credits.rs"]
+mod map_credits;
 
 #[path = "tests/layout_publication_parts.rs"]
 mod layout_publication_parts;
@@ -174,6 +179,9 @@ mod layout_legend_order;
 mod layout_legend_breaks;
 #[path = "tests/layout_legend_row.rs"]
 mod layout_legend_row;
+
+#[path = "tests/layout_legend_shared_names.rs"]
+mod layout_legend_shared_names;
 
 #[path = "tests/layout_legend_subtitle.rs"]
 mod layout_legend_subtitle;
@@ -219,6 +227,10 @@ mod layout_colorbar;
 
 #[path = "tests/layout_open.rs"]
 mod layout_open;
+
+/// A saved step that opens a project from its text (#3462, #3476).
+#[path = "tests/capabilities_inline_project.rs"]
+mod capabilities_inline_project;
 
 /// A north arrow's font (#3467).
 #[path = "tests/layout_north_font.rs"]
@@ -5629,7 +5641,7 @@ fn qgis_import_codes_only_the_notes_that_lose_data() {
     // A memory layer opens empty, so its Z values and curves held no data: plain.
     assert_eq!(json_loss("Heights", "Z and M"), Some(None));
     assert_eq!(json_loss("Arcs", "curves read as lines"), Some(None));
-    assert_eq!(json_loss("", "print layouts' legends"), Some(None), "a layout is drawing, not data: no code");
+    assert_eq!(json_loss("", "legends whose map isn't on their page"), Some(None), "a layout is drawing, not data: no code");
     let said = s.notices_since(mark);
     let with = |code| said.iter().filter(|n| n.loss() == Some(code)).collect::<Vec<_>>();
     assert!(with(LossCode::DroppedFeature)[0].text.contains("Unsupported"), "{said:?}");
@@ -32015,6 +32027,76 @@ fn repair_source_checks_the_extrusion_base_field() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A layer on a linked file whose fields `KEEP` and `keep` differ only by case (#3560).
+#[cfg(not(target_arch = "wasm32"))]
+fn case_folded_fixture(dir: &std::path::Path, keep_upper: rustgis_data::FieldType) -> (Session, u32, rustgis_data::Dataset) {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let mut data = Dataset::new("Folded", GeometryType::Point, vec![Field::new("KEEP", keep_upper), Field::new("keep", FieldType::Text)]);
+    let number = |n: i64| if keep_upper == FieldType::Text { Value::Text(n.to_string()) } else { Value::Int(n) };
+    data.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![number(0), Value::Text("1".into())]);
+    data.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![number(1), Value::Text("0".into())]);
+    let mut session = Session::new(Project::default());
+    let id = session.map_mut().add_dataset(data.clone());
+    let layer = session.map_mut().layer_mut(id).unwrap();
+    layer.labels.default.field.clear();
+    std::fs::create_dir_all(dir).unwrap();
+    let old = dir.join("old.fgb");
+    std::fs::write(&old, rustgis_data::source::fgb::write(&layer.dataset).unwrap()).unwrap();
+    let handle = rustgis_data::source::open_path(&old, None).unwrap();
+    layer.source = Some(rustgis_map::source::SourceLayer::from_path(old.display().to_string(), None, handle));
+    (session, id, data)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repair_source_refuses_a_filter_that_would_read_the_other_case_folded_field() {
+    use rustgis_data::FieldType;
+    let dir = std::env::temp_dir().join(format!("rustgis-fold-filter-{}", std::process::id()));
+    let (mut session, id, data) = case_folded_fixture(&dir, FieldType::Integer);
+    // `keep` reads the first field so named, `KEEP`.
+    session.map_mut().layer_mut(id).unwrap().definition_query = Some("keep = 1".into());
+    // The same fields in the same order are accepted.
+    let same = dir.join("same.fgb");
+    std::fs::write(&same, rustgis_data::source::fgb::write(&data).unwrap()).unwrap();
+    session.run("layer.repairSource", &json!({"layer":id,"path":same})).unwrap();
+    // Without `KEEP`, the filter would start reading `keep`.
+    let mut without = data.clone();
+    without.fields.remove(0);
+    for feature in without.features.iter_mut() {
+        feature.attrs.remove(0);
+    }
+    let new = dir.join("without.fgb");
+    std::fs::write(&new, rustgis_data::source::fgb::write(&without).unwrap()).unwrap();
+    let error = session.run("layer.repairSource", &json!({"layer":id,"path":new})).unwrap_err();
+    assert!(error.contains("`keep = 1`") && error.contains("`KEEP` becomes `keep`"), "{error}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repair_source_checks_only_the_case_folded_field_a_name_reads() {
+    use rustgis_data::FieldType;
+    let dir = std::env::temp_dir().join(format!("rustgis-fold-type-{}", std::process::id()));
+    let (mut session, id, data) = case_folded_fixture(&dir, FieldType::Integer);
+    session.map_mut().layer_mut(id).unwrap().extrusion =
+        Some(rustgis_map::effects::Extrusion { field: Some("KEEP".into()), ..Default::default() });
+    // An identical copy keeps `KEEP` numeric: `keep` being text doesn't matter.
+    let same = dir.join("same.fgb");
+    std::fs::write(&same, rustgis_data::source::fgb::write(&data).unwrap()).unwrap();
+    session.run("layer.repairSource", &json!({"layer":id,"path":same})).unwrap();
+    // The field the name reads turning to text is still refused.
+    let mut text = data.clone();
+    text.fields[0].ty = FieldType::Text;
+    for feature in text.features.iter_mut() {
+        feature.attrs[0] = rustgis_data::Value::Text("1".into());
+    }
+    let new = dir.join("text.fgb");
+    std::fs::write(&new, rustgis_data::source::fgb::write(&text).unwrap()).unwrap();
+    let error = session.run("layer.repairSource", &json!({"layer":id,"path":new})).unwrap_err();
+    assert!(error.contains("field KEEP must remain numeric"), "{error}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Deleting the field a size mapping reads removes the mapping and says so; undo brings it back.
 #[test]
 fn deleting_a_field_clears_a_size_mapping_reading_it() {
@@ -33258,8 +33340,9 @@ fn dropped_z_values_are_said_on_import_and_export() {
 #[test]
 fn exporting_a_table_says_its_dropped_z_values() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-table-zm-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("wells.geojson");
+    // The source apart from the exports: an export over the table's own file is refused.
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    let src = dir.join("source").join("wells.geojson");
     std::fs::write(
         &src,
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2,30]}}]}"#,
@@ -33306,11 +33389,11 @@ fn exporting_a_table_says_its_dropped_z_values() {
     assert!(said(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
     // A table read without Z: no notice.
     std::fs::write(
-        dir.join("flat.geojson"),
+        dir.join("source").join("flat.geojson"),
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
     )
     .unwrap();
-    let (flat, _) = rustgis_data::io::read_path(&dir.join("flat.geojson")).unwrap();
+    let (flat, _) = rustgis_data::io::read_path(&dir.join("source").join("flat.geojson")).unwrap();
     assert!(!flat.zm_dropped, "premise");
     s.project.add_table(flat);
     for ext in ["geojson", "shp"] {
@@ -36330,7 +36413,7 @@ fn a_generalised_relief_read_in_place_has_no_step_at_the_views_edges() {
 /// is whole at once and asks for nothing more, and an export of the view over it is written rather
 /// than refused after waiting for the tile.
 #[test]
-fn a_tile_a_sparse_file_leaves_out_is_empty_not_waited_for() {
+fn a_tile_a_sparse_file_leaves_out_is_0_and_not_waited_for() {
     use crate::render::rustgis_tiles::cog::raster::window;
     use rustgis_data::raster::cog::{Example, example_with};
     use std::sync::atomic::Ordering;
@@ -36340,15 +36423,14 @@ fn a_tile_a_sparse_file_leaves_out_is_empty_not_waited_for() {
     // Its overview is level 1 (1024 pixels a side); level 0's first tile has no bytes.
     let r = s.run("layer.addUrl", &json!({"url": url.clone(), "name": "Scene"})).unwrap();
     assert_eq!(r["width"], 1024, "{r}");
-    // The file gives no no-data value, so reading the tile as no data is said (#2761).
-    let said = "1 of its 64 tiles or strips aren't in the file, and it gives no no-data value: they are read as no data";
-    assert!(s.notices_since(0).iter().any(|n| n.text.contains(said)), "{:?}", s.notices_since(0));
+    // Nothing is assumed of it: it is what GDAL reads (#2761).
+    assert!(!s.notices_since(0).iter().any(|n| n.text.contains("tiles or strips")), "{:?}", s.notices_since(0));
     let before = sent.load(Ordering::Relaxed);
     let gray = rustgis_data::raster::ColorHint::Gray;
     for _ in 0..2 {
         let w = window(&url, 0, (0, 64), (0, 64), &[0], gray.clone()).unwrap();
         assert!(!w.pending, "an empty tile isn't waited for");
-        assert!(w.raster.unwrap().bands[0].data.iter().all(|v| v.is_nan()), "empty");
+        assert!(w.raster.unwrap().bands[0].data.iter().all(|v| *v == 0.0), "0, as the file gives no no-data value");
     }
     assert_eq!(sent.load(Ordering::Relaxed), before, "nothing is fetched for it");
     // The view over it (the image's north-west corner), zoomed in past the overview: written.
@@ -67467,5 +67549,167 @@ fn parquet_without_geometry_is_added_as_a_standalone_table() {
     std::fs::write(&geo, rustgis_data::source::parquet::write(&points).unwrap()).unwrap();
     let r = s.run("layer.addData", &json!({"path": geo})).unwrap();
     assert!(r.get("layer").is_some() && r.get("table").is_none(), "{r}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `layer.addData`'s `"fields"` reads only the columns named of a Parquet table, in that order,
+/// there and when the desktop app reads it ahead; any other file, or a value that isn't a list of
+/// names, is refused rather than read whole (#3539).
+#[test]
+fn a_parquet_table_reads_only_the_fields_named() {
+    use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    let fields =
+        vec![Field::new("CO_MUN_RES", FieldType::Integer), Field::new("rate", FieldType::Double), Field::new("name", FieldType::Text)];
+    let mut ds = Dataset::new("srag", GeometryType::None, fields);
+    for i in 0..3i64 {
+        let attrs = vec![Cell::Int(3_106_200 + i), Cell::Float(0.5 * i as f64), Cell::Text(format!("m{i}"))];
+        ds.features.push(Feature { id: i as u64 + 1, geometry: None, attrs });
+    }
+    let dir = std::env::temp_dir().join(format!("rustgis-parquet-fields-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("INFLUD26.parquet").display().to_string();
+    std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+    let p = json!({"path": path, "fields": ["name", "CO_MUN_RES"]});
+    let want = [Field::new("name", FieldType::Text), Field::new("CO_MUN_RES", FieldType::Integer)];
+    let kept = |s: &Session, r: &serde_json::Value| {
+        let id = r["id"].as_u64().and_then(|i| u32::try_from(i).ok()).expect("a table id");
+        let table = &s.project.table(id).expect("the table").dataset;
+        assert_eq!(table.fields, want, "{r}");
+        assert_eq!(table.features[2].attrs, [Cell::Text("m2".into()), Cell::Int(3_106_202)]);
+    };
+    let mut s = Session::new(Project::default());
+    let r = s.run("layer.addData", &p).unwrap();
+    kept(&s, &r);
+    // Read ahead in the desktop app, the same columns.
+    let mut app = Session::new(Project::default());
+    let ahead = crate::cmd::reads::read_ahead(&mut app, "layer.addData", &p).unwrap();
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    let r = crate::cmd::reads::read_land(&mut app, read).unwrap();
+    kept(&app, &r);
+    // A name the file doesn't have says which it has.
+    let e = s.run("layer.addData", &json!({"path": path, "fields": ["rate", "x"]})).unwrap_err();
+    assert!(e.contains("no column 'x' to read; its columns are CO_MUN_RES, rate, name"), "{e}");
+    let e = s.run("layer.addData", &json!({"path": path, "fields": "name"})).unwrap_err();
+    assert!(e.contains("\"fields\" is a list of column names"), "{e}");
+    // A GeoParquet layer and a CSV file aren't read by column.
+    let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    points.features.push(Feature { id: 1, geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), attrs: vec![Cell::Int(7)] });
+    let geo = dir.join("pts.parquet");
+    std::fs::write(&geo, rustgis_data::source::parquet::write(&points).unwrap()).unwrap();
+    let csv = dir.join("t.csv");
+    std::fs::write(
+        &csv, "a,b
+1,2
+",
+    )
+    .unwrap();
+    for other in [geo, csv] {
+        let e = s.run("layer.addData", &json!({"path": other, "fields": ["n"]})).unwrap_err();
+        assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{other:?}: {e}");
+    }
+    assert_eq!(s.project.tables.len(), 1, "nothing more was added");
+    // A download: a Parquet table reads the columns named, a CSV file refuses them.
+    s.downloaded.push((7, std::fs::read(&path).unwrap()));
+    let r = s.run("layer.addDownload", &json!({"id": 7, "url": "https://example.com/INFLUD26.parquet", "fields": ["name", "CO_MUN_RES"]}));
+    kept(&s, &r.unwrap());
+    s.downloaded.push((
+        8,
+        b"a,b
+1,2
+"
+        .to_vec(),
+    ));
+    let e = s.run("layer.addDownload", &json!({"id": 8, "url": "https://example.com/t.csv", "fields": ["a"]})).unwrap_err();
+    assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `"fields"` is refused by an address that isn't a Parquet file (a cloud-optimised GeoTIFF, read
+/// in place), rather than left unheard; `"fields": null` is as if left out (#3539).
+#[test]
+fn fields_is_refused_where_it_isnt_read_and_null_is_left_out() {
+    let mut s = Session::new(Project::default());
+    let dir = std::env::temp_dir().join(format!("rustgis-fields-null-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("t.csv");
+    std::fs::write(
+        &csv, "a,b
+1,2
+",
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": csv, "fields": null})).unwrap();
+    let mut ds = rustgis_data::Dataset::new(
+        "t",
+        rustgis_data::GeometryType::None,
+        vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
+    );
+    ds.features.push(rustgis_data::Feature { id: 1, geometry: None, attrs: vec![rustgis_data::Value::Int(7)] });
+    let table = dir.join("t.parquet");
+    std::fs::write(&table, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+    s.run("layer.addData", &json!({"path": table, "fields": null})).unwrap();
+    assert_eq!(s.project.tables.len(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let e = s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "fields": ["a"]})).unwrap_err();
+    assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
+    // Named as Parquet but read as a GeoTIFF ("cog"): refused too; without "fields", added.
+    let cog = json!({"url": format!("{base}/scene.parquet"), "cog": true, "fields": ["a"]});
+    let e = s.run("layer.addUrl", &cog).unwrap_err();
+    assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
+    assert!(s.map().layers.is_empty());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.parquet"), "cog": true, "fields": null})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
+}
+
+/// A GeoParquet layer by its web address, read in place, is refused with "fields" rather than read
+/// with every column; text sent to layer.addDataText says it ignores "fields" (#3539).
+#[test]
+fn fields_on_a_remote_geoparquet_is_refused_and_text_says_it_ignores_it() {
+    use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    let mut points =
+        Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer), Field::new("m", FieldType::Integer)]);
+    points.features.push(Feature {
+        id: 1,
+        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
+        attrs: vec![Cell::Int(7), Cell::Int(8)],
+    });
+    let (base, _) = serve_ranges(rustgis_data::source::parquet::write(&points).unwrap());
+    let mut s = Session::new(Project::default());
+    let e = s.run("layer.addUrl", &json!({"url": format!("{base}/pts.parquet"), "fields": ["n"]})).unwrap_err();
+    assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
+    assert!(s.map().layers.is_empty());
+    let mark = s.notice_mark();
+    s.run("layer.addDataText", &json!({"fileName": "t.csv", "text": "a,b\n1,2\n", "fields": ["a"]})).unwrap();
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).filter(|t| t.contains("ignores 'fields'")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
+/// A GeoParquet layer read in place whose file has since lost its geometry column isn't reopened as
+/// rows without places: it says so, and how to add the file now (#3539).
+#[test]
+fn a_linked_geoparquet_that_lost_its_geometry_is_not_reopened() {
+    use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    points.features.push(Feature { id: 1, geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), attrs: vec![Cell::Int(7)] });
+    let dir = std::env::temp_dir().join(format!("rustgis-parquet-lost-geometry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pts.parquet");
+    std::fs::write(&path, rustgis_data::source::parquet::write(&points).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
+    let mut saved = s.map().layers.iter().find(|l| l.is_streamed()).expect("a linked layer").source.clone().unwrap();
+    let mut table = Dataset::new("pts", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+    table.features.push(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
+    std::fs::write(&path, rustgis_data::source::parquet::write(&table).unwrap()).unwrap();
+    let e = saved.open().unwrap_err();
+    assert!(e.contains("no geometry column any more") && e.contains("Add Data"), "{e}");
+    // By its web address, from a server without byte ranges: not opened either, saying why.
+    let (base, _) = serve_file(std::fs::read(&path).unwrap(), false);
+    let mut linked: rustgis_map::source::SourceLayer = serde_json::from_value(json!({"path": format!("{base}/pts.parquet")})).unwrap();
+    let _ = linked.open();
+    linked.wait_open(std::time::Duration::from_secs(10));
+    let e = linked.error.clone().unwrap_or_default();
+    assert!(!linked.is_open() && e.contains("no geometry column"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
 }

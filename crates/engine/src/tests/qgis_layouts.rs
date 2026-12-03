@@ -254,3 +254,65 @@ fn a_layouts_surrounds_show_the_imported_frames() {
     crate::cmd::reads::read_land(&mut s, done).unwrap();
     check(&s);
 }
+
+/// The corpus's legends come in naming the imported map's layers, showing its frame, and the
+/// layout exports.
+#[test]
+fn a_layouts_legends_name_the_imported_layers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/qgs/layout-legends.qgs");
+    let mut s = Session::new(Project::default());
+    s.run("project.importQgis", &json!({"path": path.display().to_string()})).unwrap();
+    let l = s.project.layouts.iter().find(|l| l.name == "Legends").unwrap();
+    let map = s.project.maps.iter().find(|m| m.name == "Legends").unwrap();
+    let names: Vec<String> = map.layers.iter().map(|l| l.name.clone()).collect();
+    let frame = l.first_frame().unwrap();
+    let mut legends = 0;
+    for e in &l.elements {
+        if let ElementKind::Legend { frame: f, layer_order, exclude, labels, .. } = &e.kind {
+            legends += 1;
+            assert_eq!(*f, frame);
+            for n in layer_order.iter().chain(exclude).chain(labels.keys()) {
+                assert!(names.iter().any(|m| m.eq_ignore_ascii_case(n)), "{n} not in {names:?}");
+            }
+        }
+    }
+    assert_eq!(legends, 3);
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-legends-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("legends.png");
+    let exported = s.run("layout.export", &json!({"layout": "Legends", "path": png.display().to_string(), "dpi": 36}));
+    let written = std::fs::metadata(&png).map(|m| m.len()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&dir);
+    exported.unwrap();
+    assert!(written > 0);
+}
+
+/// The corpus's grids come in on their frames as read (a measured grid in the project's system,
+/// a graticule), and the layout exports.
+#[test]
+fn a_layouts_grids_come_in_on_their_frames() {
+    use rustgis_map::layout::GridKind;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/qgs/layout-grids.qgs");
+    let mut s = Session::new(Project::default());
+    s.run("project.importQgis", &json!({"path": path.display().to_string()})).unwrap();
+    let l = s.project.layouts.iter().find(|l| l.name == "Grids").unwrap();
+    let mut grids: Vec<(f64, GridKind, f64, Option<String>)> = l
+        .elements
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::MapFrame { grid: Some(g), .. } => Some((e.x, g.kind, g.step, g.crs.clone())),
+            _ => None,
+        })
+        .collect();
+    grids.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let kinds: Vec<_> = grids.into_iter().map(|(_, k, step, crs)| (k, step, crs)).collect();
+    assert_eq!(kinds, [(GridKind::Measured, 500.0, Some("EPSG:2056".to_string())), (GridKind::Graticule, 0.005, None)]);
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-grids-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("grids.png");
+    let exported = s.run("layout.export", &json!({"layout": "Grids", "path": png.display().to_string(), "dpi": 36}));
+    let written = std::fs::metadata(&png).map(|m| m.len()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&dir);
+    exported.unwrap();
+    assert!(written > 0);
+}

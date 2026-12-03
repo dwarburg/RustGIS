@@ -14,8 +14,10 @@ pub(super) const HAIRLINE_PT: f64 = 1.0;
 
 /// What an element links to its map item as.
 pub(super) enum Link {
-    /// A scale bar or a north arrow: its `frame`.
+    /// A scale bar, a north arrow or a legend: its `frame`.
     Surround,
+    /// A legend naming no map: the first frame on its page, as QGIS lists the project's layers then.
+    FirstFrame,
     /// A numeric scale bar, a text printing `{scale}`: the layout's first frame's scale.
     Numeric,
     /// A map overview on the element (a frame): an extent indicator of its map's frame.
@@ -74,6 +76,23 @@ counts!(
     bar_text_sizes,
     bar_text_styles,
     bar_symbols,
+    legend_text_sizes,
+    legend_styles,
+    legend_groups,
+    legend_class_labels,
+    legend_hidden,
+    legend_cut,
+    legend_columns,
+    legend_patches,
+    legend_layout,
+    legend_sized,
+    legend_other,
+    legend_split,
+    legend_rows,
+    legend_names,
+    legend_far,
+    legend_long,
+    legend_labels_dropped,
     cut_texts,
     braces,
     overview_fills,
@@ -98,7 +117,9 @@ pub(super) fn known_maps(items: &[(f64, usize, Node)], pages: &Pages, dpi: f64) 
         // As `map_item` reads it: one whose extent doesn't read doesn't come in.
         .filter(|n| n.attribute("type") == Some(MAP) && map_extent(*n).is_some())
         .filter_map(|n| {
-            let uuid = n.attribute("uuid").map(str::trim).filter(|u| !u.is_empty())?;
+            // One without an id is known too (a legend naming no map shows it), and no surround
+            // names it.
+            let uuid = n.attribute("uuid").map(str::trim).unwrap_or_default();
             // Where it lands, counted nowhere: its own reading counts it.
             let place = placed(n, pages, dpi, &mut Tally::default())?;
             Some((uuid.to_string(), place.page))
@@ -107,7 +128,7 @@ pub(super) fn known_maps(items: &[(f64, usize, Node)], pages: &Pages, dpi: f64) 
 }
 
 /// Whether map item `uuid` comes in on layout `page`.
-fn on_page(tally: &Tally, uuid: &str, page: usize) -> bool {
+pub(super) fn on_page(tally: &Tally, uuid: &str, page: usize) -> bool {
     !uuid.is_empty() && tally.known.contains(&(uuid.to_string(), page))
 }
 
@@ -136,7 +157,8 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
             (Link::Overview { .. }, _) => tally.overviews_unlinked += 1,
             (Link::Surround, Some(of)) => {
                 if let Some(e) = target.layout.element_mut(l.element)
-                    && let ElementKind::ScaleBar { frame, .. } | ElementKind::NorthArrow { frame, .. } = &mut e.kind
+                    && let ElementKind::ScaleBar { frame, .. } | ElementKind::NorthArrow { frame, .. } | ElementKind::Legend { frame, .. } =
+                        &mut e.kind
                 {
                     *frame = of;
                 }
@@ -145,6 +167,36 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
             (Link::Numeric, Some(of)) => {
                 // `{scale}` prints the layout's first frame's scale.
                 tally.numeric_other += usize::from(target.layout.first_frame() != Some(of));
+                counts.add_to(tally);
+            }
+            (Link::FirstFrame, _) => match target.layout.first_frame() {
+                Some(of) => {
+                    if let Some(e) = target.layout.element_mut(l.element)
+                        && let ElementKind::Legend { frame, .. } = &mut e.kind
+                    {
+                        *frame = of;
+                    }
+                    counts.add_to(tally);
+                }
+                None => {
+                    target.layout.remove(l.element);
+                    tally.unlinked += 1;
+                }
+            },
+            // A legend whose map a full layout left out: its page's first map instead, every class
+            // listed, said (QGIS lists the legend's layers still).
+            (Link::Surround, None)
+                if target.layout.element_mut(l.element).is_some_and(|e| matches!(e.kind, ElementKind::Legend { .. }))
+                    && target.layout.first_frame().is_some() =>
+            {
+                let first = target.layout.first_frame();
+                if let Some(e) = target.layout.element_mut(l.element)
+                    && let (ElementKind::Legend { frame, all_classes, .. }, Some(of)) = (&mut e.kind, first)
+                {
+                    (*frame, *all_classes) = (of, true);
+                }
+                let mut counts = counts;
+                counts.legend_far += 1;
                 counts.add_to(tally);
             }
             (Link::Surround | Link::Numeric, None) => {
@@ -440,14 +492,14 @@ fn text_style(item: Node, counts: &mut Counts) -> (f64, Rgba, Option<String>) {
 }
 
 /// A property of a symbol held under `tag` (its first layer switched on's `key`).
-fn symbol_prop(item: Node, tag: &str, key: &str) -> Option<String> {
+pub(super) fn symbol_prop(item: Node, tag: &str, key: &str) -> Option<String> {
     let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
     let layer = first_enabled(symbol)?;
     super::super::prop(&super::super::props(layer), key).map(|v| v.trim().to_string())
 }
 
 /// A number of a symbol held under `tag` (its first layer switched on's property `key`).
-fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
+pub(super) fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
     symbol_prop(item, tag, key)?.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
@@ -459,7 +511,7 @@ fn first_enabled<'a, 'i>(symbol: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
 /// Whether a symbol held under `tag` is more than a plain colour: several layers switched on, or
 /// its layer not a simple fill or line, or patterned or dashed (a `style` or `line_style` other
 /// than solid or none, a dash of its own), or a fill with an outline of its own.
-fn symbol_not_plain(item: Node, tag: &str) -> bool {
+pub(super) fn symbol_not_plain(item: Node, tag: &str) -> bool {
     let Some(symbol) = child(item, tag).and_then(|t| t.descendants().find(|d| d.has_tag_name("symbol"))) else { return false };
     let mut on = symbol.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"));
     let Some(layer) = on.next() else { return false };
@@ -476,7 +528,7 @@ fn symbol_not_plain(item: Node, tag: &str) -> bool {
 /// The colour of a symbol held under `tag` (its first layer's fill or line colour, of those
 /// switched on), faded by the symbol's own opacity (`alpha`); a symbol with none switched on draws
 /// nothing: transparent.
-fn symbol_color(item: Node, tag: &str) -> Option<Rgba> {
+pub(super) fn symbol_color(item: Node, tag: &str) -> Option<Rgba> {
     let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
     let Some(layer) = first_enabled(symbol) else { return Some(Rgba::new(0, 0, 0, 0)) };
     let props = super::super::props(layer);
