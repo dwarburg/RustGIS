@@ -613,6 +613,22 @@ pub fn small_for(
     small_button(ui, app, icon, label, desc, id, params, false, why.is_none(), why)
 }
 
+/// [`small_for`], drawn the same, that runs nothing: whether it was clicked while available, for
+/// the caller to build parameters too costly to build each frame (a large selection's rows).
+/// `params` are those `why` was judged with, which the tooltip's shortcut is looked up by.
+pub fn small_for_clicked(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    icon: &str,
+    label: &str,
+    desc: &str,
+    id: &str,
+    params: &Value,
+    why: Option<&'static str>,
+) -> bool {
+    small_drawn(ui, app, icon, label, desc, id, params, false, why.is_none(), why).clicked() && why.is_none()
+}
+
 /// A small icon button for what the interface keeps itself (a standalone table's selection), with
 /// no command behind it: whether it was clicked while `on`.
 pub fn small_local(ui: &mut Ui, app: &mut RustGisApp, icon: &str, desc: &str, on: bool, why: Option<&'static str>) -> bool {

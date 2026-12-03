@@ -15,7 +15,7 @@ use rustgis_engine::data::{Dataset, Feature, Field, Value as V};
 use serde_json::{Value, json};
 
 use crate::theme::{Tokens, semibold};
-use crate::widgets::{small, small_for, small_local};
+use crate::widgets::{small, small_for, small_for_clicked, small_local};
 use crate::{RustGisApp, icons};
 pub(crate) use cursor::take_keys;
 
@@ -600,19 +600,26 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                 let why = app.session.why_blocked("edit.addFeature", &add_row);
                                 small_for(ui, app, "new", "", "Add row", "edit.addFeature", add_row, why);
                                 // Its selection is the table view's own: cleared here, deleted by number.
-                                let rows: Vec<usize> = app
-                                    .session
-                                    .project
-                                    .table(id)
-                                    .map(|tb| table_rows(&app.table.table_selection, tb).to_vec())
-                                    .unwrap_or_default();
-                                let none = rows.is_empty().then_some("nothing is selected");
+                                let selected =
+                                    app.session.project.table(id).is_some_and(|tb| !table_rows(&app.table.table_selection, tb).is_empty());
+                                let none = (!selected).then_some("nothing is selected");
                                 if small_local(ui, app, "clear_sel", "Clear selection", none.is_none(), none) {
                                     app.table.table_selection.remove(&id);
                                 }
-                                let delete = json!({"table": id, "rows": rows});
+                                // Judged by the table alone, which is all its conditions read; the
+                                // rows, as many as the table has, go into the command only when
+                                // clicked, not on every frame the button is drawn.
+                                let delete = json!({"table": id});
                                 let why = none.or_else(|| app.session.why_blocked("edit.delete", &delete));
-                                small_for(ui, app, "delete", "", "Delete selected rows", "edit.delete", delete, why);
+                                if small_for_clicked(ui, app, "delete", "", "Delete selected rows", "edit.delete", &delete, why) {
+                                    let rows = app
+                                        .session
+                                        .project
+                                        .table(id)
+                                        .map(|tb| table_rows(&app.table.table_selection, tb).to_vec())
+                                        .unwrap_or_default();
+                                    let _ = app.run_by_user("edit.delete", json!({"table": id, "rows": rows}));
+                                }
                                 small(ui, app, "field", "", "Add field", "ui.dialog", json!({"name": "addField", "table": id}), false);
                                 small(
                                     ui,
