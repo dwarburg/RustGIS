@@ -175,10 +175,12 @@ Select a standalone table's rows as a layer's: click a row, Ctrl-click (⌘-clic
 one away, or press Ctrl+A (⌘A) for them all; **Selected only** then shows just those. While
 editing is on, **Delete selected rows** in the toolbar, **Delete** in a row's menu or the Delete
 key deletes them, and Undo brings them back. A table's selection belongs to its view: it isn't
-saved with the project, selecting isn't an Undo step, and it is forgotten when rows are added or
-deleted. With a table shown, Delete deletes its rows and never the features selected on the map.
-Scripts and the Assistant delete rows by number with `edit.delete`, giving `"table"` and
-`"rows"` (numbered from 0, as the Assistant's read-rows tool numbers them).
+saved with the project, selecting isn't an Undo step, and it is forgotten whenever the table's
+rows change (a row added or deleted, a value edited, an Undo, by the view, a script or the
+command line), so it never points at another row. With a table shown, Delete deletes its rows and
+never the features selected on the map. Scripts and the command line delete rows by number with
+`edit.delete`, giving `"table"` and `"rows"` (numbered from 0, the first row being 0). As with the
+other table writes above, the AI Assistant can't delete a table's rows on the desktop.
 
 ```text
 edit.setValue={"table":"sites","row":0,"field":"street","value":"Rue Cler"}

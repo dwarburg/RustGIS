@@ -53,14 +53,24 @@ pub struct TableState {
     table_selection: HashMap<u32, TableSelection>,
 }
 
-/// The rows selected in a standalone table: dataset rows, sorted and once each, for the
-/// contents (`instance`) and the number of rows (`len`) they were picked in. A change to either
-/// (rows deleted or added, an Undo, the table replaced) forgets them, so a row number never
-/// points at another row.
+/// The rows selected in a standalone table: dataset rows, sorted and once each, for the table
+/// (`instance`) and the very rows (`source`) they were picked in. Any change to the rows forgets
+/// them (rows deleted or added by the view, a script, the Assistant or Undo; a value edited; the
+/// table replaced): a row number never points at another record, even when a delete and an add
+/// leave as many rows as before.
 struct TableSelection {
     instance: u64,
-    len: usize,
+    /// The rows the numbers are for: a weak key, as [`RowOrder`]'s, that stops matching after any
+    /// change to them without keeping the old rows alive.
+    source: Weak<Vec<Feature>>,
     rows: Vec<usize>,
+}
+
+impl TableSelection {
+    /// Whether these rows are still `table`'s, unchanged.
+    fn fits(&self, table: &rustgis_engine::project::Table) -> bool {
+        self.instance == table.instance_id() && self.source.ptr_eq(&table.dataset.features.allocation_key())
+    }
 }
 
 /// The standalone table the attribute table shows (none while it shows a layer), with its
@@ -89,7 +99,7 @@ pub(crate) fn select_all_shown_table(app: &mut RustGisApp) -> bool {
 /// of the selections alone, so the grid can hold them while it changes the rest of the state.
 fn table_rows<'a>(selections: &'a HashMap<u32, TableSelection>, table: &rustgis_engine::project::Table) -> &'a [usize] {
     match selections.get(&table.id) {
-        Some(sel) if sel.instance == table.instance_id() && sel.len == table.dataset.features.len() => &sel.rows,
+        Some(sel) if sel.fits(table) => &sel.rows,
         _ => &[],
     }
 }
@@ -110,7 +120,8 @@ impl TableState {
         }
         now.sort_unstable();
         now.dedup();
-        self.table_selection.insert(table.id, TableSelection { instance: table.instance_id(), len, rows: now });
+        let source = table.dataset.features.allocation_key();
+        self.table_selection.insert(table.id, TableSelection { instance: table.instance_id(), source, rows: now });
     }
 }
 
@@ -267,9 +278,7 @@ pub(crate) fn prune_views(app: &mut RustGisApp) {
         app.table.opened = app.session.opened;
     }
     let project = &app.session.project;
-    app.table
-        .table_selection
-        .retain(|id, sel| project.table(*id).is_some_and(|t| t.instance_id() == sel.instance && t.dataset.features.len() == sel.len));
+    app.table.table_selection.retain(|id, sel| project.table(*id).is_some_and(|t| sel.fits(t)));
     let fields_for = |key: ViewKey| match key {
         ViewKey::Layer(instance) => {
             project.maps.iter().flat_map(|m| &m.layers).find(|l| l.instance_id() == instance).map(|l| &l.dataset.fields)
@@ -1632,17 +1641,34 @@ mod tests {
         assert_eq!(selected(&h), [3]);
         assert_eq!(h.state().session.undo_depth(), depth, "selecting a table's rows is no Undo step");
 
+        // A row deleted and another added elsewhere (a script, the command line) leave as many
+        // rows as before, but row 3 now holds another record: the selection is forgotten.
+        h.state_mut().run("edit.delete", json!({"table": table, "rows": [0]})).unwrap();
+        h.state_mut().run("edit.addFeature", json!({"table": table, "attributes": {"Name": "India"}})).unwrap();
+        h.run_steps(2);
+        assert_eq!(names(&h), ["Foxtrot", "Golf", "Hotel", "India"]);
+        assert!(selected(&h).is_empty(), "row 3 is India now, not the Hotel selected");
+        undo(&mut h);
+        undo(&mut h);
+        assert_eq!(names(&h), ["Echo", "Foxtrot", "Golf", "Hotel"]);
+        assert!(selected(&h).is_empty(), "nor after Undo");
+        // (The table's last rows sit under the status bar and the notices in this window: the
+        // clicks are on its first.)
+        h.get_by_label("Foxtrot").click();
+        h.run_steps(3);
+        assert_eq!(selected(&h), [1]);
+
         // Selected only shows the selected rows.
         h.get_by_label("Selected only").click();
         h.run_steps(3);
-        assert!(h.query_by_label("Echo").is_none() && h.query_by_label("Hotel").is_some());
+        assert!(h.query_by_label("Echo").is_none() && h.query_by_label("Foxtrot").is_some());
         h.get_by_label("Selected only").click();
         h.run_steps(3);
 
         // The toolbar's Delete: one Undo step, and the selection is forgotten with the rows.
         h.get_by_label("Delete selected rows").click();
         h.run_steps(3);
-        assert_eq!(names(&h), ["Echo", "Foxtrot", "Golf"]);
+        assert_eq!(names(&h), ["Echo", "Golf", "Hotel"]);
         assert!(selected(&h).is_empty());
         assert!(h.get_by_label("Delete selected rows").accesskit_node().is_disabled(), "nothing is selected");
         undo(&mut h);
