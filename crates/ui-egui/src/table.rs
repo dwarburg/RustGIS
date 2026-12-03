@@ -229,7 +229,7 @@ pub(crate) fn prune_views(app: &mut RustGisApp) {
     }
     // The column being renamed is gone, or another field took its place.
     if app.table.renaming.as_ref().is_some_and(|r| {
-        fields_for(r.view).and_then(|fields| fields.get(r.col)).is_none_or(|f| f.name != r.name)
+        fields_for(r.view).is_none_or(|fields| !same_columns(fields, &r.schema))
             || matches!(r.view, ViewKey::Table(id) if project.table(id).is_none_or(|t| Some(t.instance_id()) != r.table_instance))
     }) {
         app.table.renaming = None;
@@ -372,6 +372,7 @@ struct ColumnRename {
     view: ViewKey,
     /// The table contents this draft belongs to; ordinary edits preserve the identity.
     table_instance: Option<u64>,
+    schema: Vec<Field>,
     col: usize,
     /// The field's name, which the command finds it by.
     name: String,
@@ -571,6 +572,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             }
             // The grid borrows the data source (the toolbar's commands may have changed it) until
             // the frame's commands are resolved to what they need, below.
+            let streamed = is_layer && layer_id.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.is_streamed());
             let source = match key {
                 ViewKey::Layer(_) => layer_id.and_then(|id| app.session.map().layer(id)).map(|l| (&l.dataset, l.selection.as_slice())),
                 ViewKey::Table(id) => app.session.project.table(id).map(|tb| (&tb.dataset, &[] as &[usize])),
@@ -713,9 +715,16 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                     }
                                     // Found by the field's name, as Convert and Delete are.
                                     if ui
-                                        .add_enabled(ds.field_index(&fd.name) == Some(i), egui::Button::new(tl!("Rename Column…")))
+                                        .add_enabled(
+                                            !streamed && ds.field_index(&fd.name) == Some(i),
+                                            egui::Button::new(tl!("Rename Column…")),
+                                        )
                                         .on_hover_text(tl!("Show the column by another name; the field keeps its own."))
-                                        .on_disabled_hover_text(shadowed())
+                                        .on_disabled_hover_text(if streamed {
+                                            tl!("Load All Features before renaming a column.")
+                                        } else {
+                                            shadowed()
+                                        })
                                         .clicked()
                                     {
                                         rename_column = Some(i);
@@ -936,11 +945,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             // runs while the grid's borrow (or a copy) holds the rows.
             let field_name = |i: usize| ds.fields.get(i).map(|fd| fd.name.clone());
             let statistics = statistics.and_then(|i| field_name(i).map(|name| (i, name)));
-            let streamed = is_layer && layer_id.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.is_streamed());
             // Only the dialog's background scan takes a copy, and only when it opens.
             let convert = convert.and_then(|(i, ty)| field_name(i).map(|name| (i, ty, name, (!streamed).then(|| ds.clone()))));
             let delete_field = delete_field.and_then(field_name);
-            let rename_column = rename_column.and_then(|i| ds.fields.get(i).map(|fd| (i, fd.name.clone(), fd.display().to_string())));
+            let rename_column =
+                rename_column.and_then(|i| ds.fields.get(i).map(|fd| (i, fd.name.clone(), fd.display().to_string(), ds.fields.clone())));
             // A rename kept with the column shown as it was runs nothing: no Undo step for it.
             let rename = renamed.map(|kept| {
                 kept.filter(|(name, text)| {
@@ -994,9 +1003,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                     }
                 }
             }
-            if let Some((col, name, text)) = rename_column {
+            if let Some((col, name, text, schema)) = rename_column {
                 app.table.editing = None;
-                app.table.renaming = Some(ColumnRename { view: key, table_instance, col, name, text, focus: true });
+                app.table.renaming = Some(ColumnRename { view: key, table_instance, schema, col, name, text, focus: true });
             }
             if let Some(name) = delete_field {
                 // Refused (a definition query reading it): said, unless the command said so.
@@ -2422,6 +2431,18 @@ mod tests {
         h.state_mut().run("edit.addField", json!({"table": table, "name": "gamma", "type": "text"})).unwrap();
         h.run_steps(2);
         assert!(h.state().table.editing.is_none(), "dropped when the fields change");
+        let before_close = undo_steps(&h);
+        h.get_by_label("alpha").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Rename Column…").click();
+        h.run_steps(2);
+        h.event(egui::Event::Text("Kept on close".into()));
+        h.run_steps(2);
+        h.get_by_label("×").click();
+        h.run_steps(2);
+        assert_eq!(field(&h).alias.as_deref(), Some("Kept on close"), "Close commits like a click elsewhere");
+        assert_eq!(undo_steps(&h), before_close + 1);
+        assert!(h.state().session.table_standalone.is_none());
     }
 
     #[test]
@@ -2454,6 +2475,7 @@ mod tests {
             assert!(h.state().table.renaming.is_none(), "a hidden rename must be discarded");
             h.state_mut().session.table_standalone = Some(first);
             h.run_steps(2);
+            assert!(h.state().table.renaming.is_none(), "returning must not restore a rename draft");
             h.get_by_label("alpha");
             h.key_press(egui::Key::Enter);
             h.run_steps(2);
@@ -2498,6 +2520,40 @@ mod tests {
             assert_eq!(h.state().session.project.table(id).unwrap().dataset.fields[0].alias.as_deref(), (!replaced).then_some("Draft"));
             assert_eq!(h.state().session.undo_depth(), before + usize::from(!replaced));
         }
+    }
+
+    #[test]
+    fn a_column_rename_does_not_follow_a_deleted_duplicate() {
+        use rustgis_engine::data::{FieldType, GeometryType};
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let mut ds = Dataset::new("twins", GeometryType::None, vec![Field::new("alpha", FieldType::Integer); 2]);
+        ds.push(None, vec![V::Int(1), V::Int(2)]);
+        let id = app.session.project.add_table(ds);
+        app.session.table_standalone = Some(id);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.query_all_by_label("alpha").next().unwrap().click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Rename Column…").click();
+        h.run_steps(2);
+        h.event(egui::Event::Text("Old draft".into()));
+        h.run_steps(2);
+        h.state_mut().session.run("edit.deleteField", &json!({"table": id, "field": "alpha"})).unwrap();
+        let before = h.state().session.undo_depth();
+        h.run_steps(2);
+        assert!(h.state().table.renaming.is_none(), "schema changed under a column rename");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        let table = h.state().session.project.table(id).unwrap();
+        assert_eq!(table.dataset.fields.len(), 1);
+        assert_eq!(table.dataset.fields[0].alias, None);
+        assert_eq!(h.state().session.undo_depth(), before);
     }
 
     /// Typing into a cell of a reordered table, with a column hidden before it, writes the field
