@@ -236,8 +236,15 @@ pub(crate) fn icon(kind: &str) -> &'static str {
         kind if DATABASE_KINDS.contains(&kind) => "database",
         "stac" => "search",
         "s3" => "bucket",
+        "xyz" => "basemap",
         _ => "globe_view",
     }
+}
+
+/// A saved connection's icon: tiles for any connection whose address is a tile template, an
+/// older `service` row that holds one included.
+pub(crate) fn connection_icon(c: &Connection) -> &'static str {
+    if rustgis_engine::connections::is_xyz(c) { "basemap" } else { icon(&c.kind) }
 }
 
 /// The kinds Add From Service connects to.
@@ -3140,6 +3147,19 @@ mod tests {
         let applied = rustgis_engine::render::rustgis_tiles::logins::apply(&t.url).unwrap().unwrap();
         assert_eq!(applied.header.unwrap().1, "secret-xyz");
         assert_eq!(app.dialogs.open, None, "the tiles are added without a dialog");
+    }
+
+    #[test]
+    fn a_tile_template_connection_shows_the_tiles_icon_whatever_its_kind() {
+        let template = "https://tiles.example/{z}/{x}/{y}.png";
+        let of = |kind: &str, address: &str| {
+            connection_icon(&Connection { kind: kind.into(), address: address.into(), ..Connection::default() })
+        };
+        assert_eq!(icon("xyz"), "basemap");
+        assert_eq!(of("xyz", template), "basemap");
+        assert_eq!(of("service", template), "basemap", "an older service row holding a template");
+        assert_eq!(of("service", "https://maps.example/wms"), "globe_view");
+        assert_eq!(of("postgres", "postgresql://db.example/gis"), "database");
     }
 
     #[test]
