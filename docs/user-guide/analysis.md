@@ -4,8 +4,8 @@
 
 **Home › Select** picks features by clicking or dragging a box. Open **Select options** to choose
 **Select by Polygon** (click vertices; click the first vertex or double-click to finish), **Select by
-Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance and click
-its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
+Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance (up to
+5,000 km) and click its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
 centre to reuse that distance or edit the box to correct it. Bare numbers use metres or feet,
 following the measurement setting; `m`, `km`, `ft` and `mi` suffixes select units explicitly.
 Use a decimal point and no thousands separators. Shift adds to the selection; Ctrl/Cmd removes;
@@ -124,8 +124,10 @@ that it cannot keep.
 Text that doesn't match becomes empty, and a notice counts those rows and shows the first
 few; undo brings the text back. Digits past the microsecond are rounded to it, and a notice
 counts those. A field with text and none of it a date is refused and stays text. A field with
-a domain, subtypes or contingent values, or one a definition query or display filter would no
-longer read as dates (comparing it with a number), is refused.
+a domain, subtypes, a subtype default, contingent values or a calculation rule, or one a
+definition query or display filter would no longer read as dates (comparing it with a number),
+is refused. Design names its field ignoring case, so with two fields named the same but for case
+it belongs to the first of them.
 
 #### Editing a standalone table
 
@@ -553,10 +555,11 @@ east–west), and the tool says how many features reach that far. For a layer in
 (see above), the tolerance is a length in that system, the same everywhere. A feature without
 geometry is left out, and the tool says how many. A tolerance of 0 leaves every line and polygon as
 it is. Otherwise a line or polygon with a coordinate missing, or a longitude too far out to place,
-is left as it was; a latitude past ±90° is taken as the pole; a line part of fewer than 2 vertices
-beside a longer one is left out; and, in a run that can't be canceled, a feature too intricate to
-simplify whole within the work allowed keeps more vertices than asked in part of it (a run you can
-cancel takes no limit, looking at Cancel within each feature). The tool says how many of each.
+is left as it was; in longitude/latitude, a latitude past ±90° is taken as the pole; a line part of
+fewer than 2 vertices beside a longer one is left out; and, in a run that can't be canceled, a
+feature too intricate to simplify whole within the work allowed keeps more vertices than asked in
+part of it (a run you can cancel takes no limit, looking at Cancel within each feature). The tool
+says how many of each.
 
 **Kernel Density** (`kernelDensity`) calculates a continuous magnitude-per-unit-area raster
 surface from point features using a Quartic (biweight, default) or Gaussian kernel (truncated at 3σ and
@@ -883,12 +886,14 @@ gp.run={"tool":"split","params":{"input":"roads","split":"districts","field":"na
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split leave out a
 feature of the clip, erase, overlay, update or split layer with no polygon, and say how many: one
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
-are), or an empty polygon. Clip also leaves out a mask whose polygons, unioned, have no area, and
-the others a feature of several parts that, unioned, come to nothing (Update writes it as it is),
-saying how many. Clip also says how many input features it leaves out for having no geometry, or
-an empty one. When none of the features of that layer is left, Clip, Intersect and Split, whose
-result would be empty, stop with an error. In all of them, a feature selected twice in that layer is
-used once.
+are), an empty polygon, or one with a coordinate that isn't a number. Clip also leaves out a mask
+whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
+to nothing (Update writes it as it is), saying how many. An input polygon with a coordinate that
+isn't a number is left out by Clip, Intersect and Split and kept uncut by the others, and a line is
+broken at one; each is said, with how many. Clip also says how many input features it leaves out
+for having no geometry, or an empty one. When none of the features of that layer is left, Clip,
+Intersect and Split, whose result would be empty, stop with an error. In all of them, a feature
+selected twice in that layer is used once.
 
 **Near** (`near`) copies `input` and adds, for each feature, the nearest feature of `near`: its OID
 as the attribute table shows it (`near_fid`), the distance to it (`near_dist`, in `units`,
@@ -1023,7 +1028,7 @@ In the Tools pane, use **Add statistic** to pick each field and statistic. The s
 offers the operations supported by that field's type, including percentiles `P1` through `P99`
 for numeric fields. Use **Add field** under **Case Fields** to group by several fields. Move
 entries up or down to choose their output order, or remove them. Leaving Statistics empty keeps
-the single **Statistics Field** shortcut. These lists are also available in ModelBuilder; for an
+the single **Statistics Field** shortcut. These lists are also available in Model Designer; for an
 input produced by another tool, type its field names before running the model.
 
 | Statistic | What it is |
@@ -1137,7 +1142,7 @@ gp.run={"tool":"pivotTable","params":{"input":"incomes","fields":"county","pivot
 | A | 10 | 11 | |
 | B | 20 | | 22 |
 
-Use **Add field** under **Row Fields** in the Tools pane or ModelBuilder to choose several row
+Use **Add field** under **Row Fields** in the Tools pane or Model Designer to choose several row
 fields and order them with **Move up** and **Move down**.
 
 Without `statistic`, each row and pivot value can have one record at most; the tool names the
@@ -1549,7 +1554,10 @@ You can install the tools again at any time. In the browser,
 **Remove** unloads the tools and stops loading them when RustGIS starts.
 
 An existing desktop runner is kept when RustGIS updates. To update a runner installed by RustGIS
-in place, run `gp.installGeolibre` from the command line in the updated RustGIS build. It downloads
+in place, run `gp.installGeolibre` from the command line in the updated RustGIS build, as the
+same user as the desktop app and with the same `RUSTGIS_APP_DATA_DIR` (and on Linux
+`XDG_DATA_HOME`), or none when the app uses the default folder; another folder installs a second
+runner the app doesn't use. It downloads
 and checks the replacement before changing the installed program, so a download or verification
 failure leaves the installed runner in place. Restart the desktop app afterwards to reload its
 tools. For a runner you located yourself, download the new release and use **Locate…**.
@@ -1898,9 +1906,16 @@ moves to is read with a short form of its help.
 Accepting a command on a line of its own adds its braces: with its required keys ready for their
 values, the cursor at the first (`map.goToXY {"lon": , "lat": }`), or empty with the cursor inside
 when every key may be left out; a command with no parameters gets none, and a line that has
-parameters keeps them. While you type a command's parameters (the cursor inside its `{…}`), the same help stays by the cursor;
-Escape closes it. A quote that starts a key in a command's braces opens the list of its keys not
-given yet, beside the highlighted key's description; accepting one closes it with its colon
+parameters keeps them. While you type a command's parameters (the cursor inside its `{…}`), the same
+help shows beside the Script pane, level with the line, so the script stays in view. With no room on
+either side it shows by the cursor, short: the signature, cut off past two lines, and the parameter
+the cursor is in, with **More** for the whole help and **Less** to go back (Ctrl+Shift+Space does
+either; on macOS too it is the Ctrl key); a command with no parameters keeps its whole help, with
+no button. Escape closes it. If the help is in the way, drag the grip at its top to move it: it
+shows there from then on, until you close the app, and a double-click on the grip puts it back
+where it goes by itself. A quote that starts a key in a command's
+braces opens the list of its keys not given yet, beside the highlighted key's description; accepting
+one closes it with its colon
 (`"size": `). The same goes in a key's own object, or in each object of its list, for the keys the
 command's description gives it (`topology.rules {"add": {"rule": …}}`). In a `gp.run` line, a
 quote after `"tool": ` opens the list of the tools, beside the highlighted tool's help; accepting
@@ -1970,14 +1985,16 @@ the box. Escape in the bar, or the close button, closes it and leaves the curren
 the box. Escape in the box closes it too, once no list or help is open over the box, and the cursor
 stays where it is.
 
-## ModelBuilder
+<a id="modelbuilder"></a>
+
+## Model Designer
 
 <figure markdown="span">
-  ![ModelBuilder after a run: Cities buffered by 300 km clip the Rivers into "Rivers near cities", and Countries are dissolved by continent; every node is ticked and the results are on the map](https://assets.rustgis.app/images/modelbuilder.webp)
+  ![Model Designer after a run: Cities buffered by 300 km clip the Rivers into "Rivers near cities", and Countries are dissolved by continent; every node is ticked and the results are on the map](https://assets.rustgis.app/images/modelbuilder.webp)
   <figcaption>A model after its run: each node is ticked, and its outputs are layers on the map.</figcaption>
 </figure>
 
-**Analyze › Model Builder** opens a model in a view of its own, a tab beside the maps and
+**Analyze › Model Designer** opens a model in a view of its own, a tab beside the maps and
 layouts. A model is a graph of three kinds of node: **inputs** (blue) name layers of the map,
 **tools** (amber) are geoprocessing tools, and **outputs** (green) keep a result as a layer of
 their name.
@@ -2034,7 +2051,7 @@ canvas bounds, are refused before they can be changed. Repeated inputs stay inta
 model is saved or renamed. If import must trim, shorten or replace a model name, or make it unique,
 it reports the change with a notice.
 
-Step files keep the existing 2,000-step limit. Converting steps to a ModelBuilder graph has a
+Step files keep the existing 2,000-step limit. Converting steps to a Model Designer graph has a
 1,000-step limit: opening, exporting or checking (`model.validate`) a larger model as a graph
 gives an error and leaves the
 original steps intact. References to a step that is not earlier in the model, or has no layer
@@ -2043,7 +2060,7 @@ steps or be shared as a web tool.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`
-stands for step 1's output) run as they always have until they are saved from ModelBuilder, which
+stands for step 1's output) run as they always have until they are saved from Model Designer, which
 shows them as a graph and saves them as one. The `model.*` commands build, check (`model.validate`),
 save and run models without the canvas:
 

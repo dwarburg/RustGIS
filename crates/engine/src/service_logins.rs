@@ -433,7 +433,6 @@ impl SessionLogins {
     /// login not open is refused with that reason. Dropping it ends none of the logins it borrowed,
     /// which stay this session's; one logged out here meanwhile is no longer active, and its
     /// requests are refused.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn borrowing(&self, origins: &BTreeSet<String>, refused: BTreeMap<String, String>) -> Self {
         let mut copy = Self::new();
         copy.active = self.active.iter().filter(|(_, a)| origins.contains(&a.origin)).map(|(id, a)| (id.clone(), a.clone())).collect();
@@ -441,6 +440,13 @@ impl SessionLogins {
         copy.logged_out.clone_from(&self.logged_out);
         copy.borrowed = Some(refused);
         copy
+    }
+
+    /// A borrowing copy of every login open here, for a copy of this session that draws what it
+    /// has (a publication preview, #3475): it opens none of its own.
+    pub(crate) fn borrowing_open(&self) -> Self {
+        let origins = self.active.values().map(|a| a.origin.clone()).collect();
+        self.borrowing(&origins, BTreeMap::new())
     }
 
     /// Starts or ends [`SessionLogins::anonymous`] reads, saying what it was.
@@ -1074,7 +1080,7 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
                 // is); one not open yet, or whose open failed, opens on the next sync.
                 if changed {
                     if source.is_open() {
-                        let _ = source.reopen();
+                        let _ = source.reopen(&l.dataset.fields);
                     } else {
                         source.clear_error();
                     }

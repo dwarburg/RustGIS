@@ -263,6 +263,8 @@ layer.classStyle={"layer":"Countries","value":"1. High income: OECD","color":"#2
 layer.classStyle={"layer":"Countries","index":0,"label":"Under 1 million"}
 layer.classStyle={"layer":"Countries","index":0,"color":"#2E6B4FFF"}
 layer.classStyle={"layer":"Countries","other":true,"label":"No data"}
+layer.classStyle={"layer":"Countries","field":"income_grp","value":"New category","create":true}
+edit.setValue={"layer":"Annotations","row":0,"field":"class","value":"truck","classStyle":true}
 ```
 
 To list several Unique Values classes as one legend entry, tick two or more of them in the list,
@@ -652,9 +654,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   out is kept).
 - **Offset**: a label moved from where its position puts it, right and down in points
   (Labeling pane › Position › **Offset right**, **Offset down**, −200 to 200; negative moves it
-  left or up), growing with the labels at a reference scale. A label along a line isn't moved
-  (`labels.placement={"layer": "Cities", "position": "aboveRight", "offset": [5.7, -2.8]}`; an
-  offset can be given without a position).
+  left or up), growing with the labels at a reference scale. Position and offset are the screen's
+  on a turned or tilted map too; a label square to a line takes its offset along and across that
+  direction instead. A label along a line isn't moved
+  (`labels.placement={"layer": "Cities", "position": "aboveRight", "offset": [5.7, -2.8]}`;
+  an offset can be given without a position).
 - **Wrapping**: a label's text broken into lines (Labeling pane › Symbol): **Wrap at** a
   character (or a few, up to 8), a line break wherever it occurs, left out (a space puts each
   word on its own line, `/` breaks `Zürich/Winterthur`), and **Wrap length**, the longest line in characters, broken
@@ -691,6 +695,25 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   win over the towns' without moving the river layer above them, which would change what draws
   on top (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
   past 0 or 10 brought to it, with a notice; `null` is 5).
+- **Obstacle weight** (Labeling pane › Position, under Weight, for a layer with points): how
+  much labels keep off a layer's points (0 to 10, 0 to start with: no obstacle). A label whose
+  class's **Weight** isn't above it isn't placed over one of those points: it tries its other
+  places where its class has them or its callout, else it is left out and shows in View Unplaced.
+  A heavier label goes over them. A label never keeps off its own feature's point, nor, for a
+  point's label, one in the same place on the screen in any layer (an annotation goes over the
+  point it came from); it keeps off the other points, of its layer too.
+  Only the points drawn count (a clustered or heat map layer draws none), whether or not their
+  layer's labels are on; vector tile labels keep off them too. Points that show nothing (a wholly
+  transparent layer or symbol) are none. Points in one point of the screen count as one, so a
+  dense layer takes room as the view does, not as its rows do, and a marker counts as no more
+  than 32 points from its centre. A frame holds only as many obstacles as memory allows (never
+  fewer than 250,000): past that, the layer's remaining points aren't kept off, and a notice says
+  how many. Points a layer mask hides still count. The points of a graphics layer (its text and
+  images) are no obstacle. A label moved by hand, one with Show all labels and locked labels are
+  drawn where they go, over them or not. Layers with points only for now; the row is the same for
+  every class of the layer, and a command sets it too
+  (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is rounded and a
+  number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points
@@ -732,12 +755,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   moves and old label locks because replacement data can reuse feature ids, with a counted notice
   and undo restoration. Opening a project, importing a map or styles, or adding a layer file
   reports invalid, duplicate or excess moved-label entries that were ignored, callout lengths that
-  were adjusted, label weights that were not a whole number from 0 to 10, label clearances that
-  were not a number from 0 to 100 points, label duplicate distances that were not a number from 1
-  to 2000 points, and Show all labels settings that were not true or
-  false. A callout length given
-  to `labels.placement` outside 5 to 500 points is brought within range with a notice. Clean
-  settings give no such notice.
+  were adjusted, label weights and obstacle weights that were not a whole number from 0 to 10,
+  label clearances that were not a number from 0 to 100 points, label duplicate distances that
+  were not a number from 1 to 2000 points, and Show all labels settings that were not true or
+  false. A callout length given to `labels.placement` outside 5 to 500 points is brought within
+  range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and
   italic take the family's own bold and italic faces where it has them. The family is saved by
@@ -802,19 +824,29 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
   polygon, as seen on the screen (the point with the most room round it for something as wide and
   tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where
-  another label takes that place, it goes where it goes without this setting, and is left out if
-  that is taken too (Labeling pane › Position › **Try other places inside the polygon**, for polygon
-  layers). With that point out of view, the label stays where it goes without this. With both out of
-  view, the label goes where its shape fits best inside the part of the polygon in view, the view's
-  edges counting as the polygon's own: it follows that part as the map moves (Lock holds it), and is
-  left out if another label takes its place. On a multipolygon this is the part its label is for;
+  another label takes that place, it goes where it goes without this setting. With that taken too,
+  a name wider or taller than the polygon on the screen (a small country, an island) goes round it:
+  just off the box round it, in the order round points (above right, above left, below right,
+  below left, right, left, above, below), at the places in view (on the globe, those on it). A name
+  that fits that box stays on its polygon, so it never reads as a neighbour's: it tries up to 16
+  more places inside, in the same order, a text box (and the class's clearance) away from the
+  first place and then two, only where the whole name is inside the polygon, holes kept out, and
+  in view. It is left out if every place is taken (Labeling pane › Position › **Try other places
+  inside and around the polygon**, for polygon layers). A label turned by an angle expression
+  tries neither the places further inside nor those round the polygon. With
+  the first place inside out of view, the label starts where it goes without this. With both
+  places inside out of view, it goes where its shape fits best inside the part of the polygon in
+  view, the view's edges counting as the polygon's own: it follows that part as the map moves (Lock
+  holds it), and if another label takes its place it goes further inside that part, or round the
+  polygon, as above. On a multipolygon this is the part its label is for;
   other parts in view don't take it. On the globe only the part on this side of the horizon counts:
   the shape is fitted to it, and what is behind the horizon is out of view. On a polygon more than
   64 times longer than wide on screen, once narrowed to the text's shape, only its first 64 widths
   are searched. Curved labels and labels along a guide don't use it: the box is hidden for them,
   the command refuses to turn it on, and a setting already on has no effect. Off by default,
-  as round points; the class's position and offset apply from each of the two places (Above sets the
-  name above that point), and Lock keeps the place each label took
+  as round points; the class's position and offset apply from each of the two places inside (Above
+  sets the name above that point, and the same from each place further inside), the offset alone
+  to those round it, and Lock keeps the place each label took
   (`labels.placement={"layer": "Lakes", "otherPositions": true}`).
 - **Other places along lines**: a Parallel or Curved label whose place at the middle is taken, or
   (curved) where the line bends too sharply, tries up to seven others along the same stretch,

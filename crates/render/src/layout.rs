@@ -8,10 +8,10 @@ use rustgis_data::GeometryType;
 use rustgis_data::query::{Env, SeriesPage};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
-    ArrowStyle, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT,
-    Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle,
-    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TextAlign, TextCase, TextVAlign, TickSide, UnitLabelPosition, frame_camera,
-    layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    ArrowStyle, COLORBAR_TEXT_PT, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK, LAYOUT_TEXT_SIZE,
+    LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle,
+    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign, TickSide,
+    UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -22,6 +22,7 @@ use crate::{View, paint, point_marks, text};
 mod chart;
 mod colorbar;
 mod coverage;
+mod credit;
 mod dynamic_text;
 mod frame;
 mod grid;
@@ -39,6 +40,7 @@ mod textbox;
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;
+pub use credit::*;
 pub use dynamic_text::*;
 pub use frame::*;
 pub use grid::*;
@@ -51,6 +53,7 @@ pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
 use table::*;
+pub use table::{TableCut, table_cut, table_notices, tables_cut};
 pub use textbox::*;
 
 /// Page values for dynamic text.
@@ -64,18 +67,25 @@ pub struct PageInfo {
 }
 
 /// Takes the series page's expression values before any frame changes a streamed layer's
-/// drawing window. An ordinary layout or a missing index row has no page variables.
-pub fn series_env(layout: &Layout, maps: &[Map]) -> Env {
+/// drawing window. An ordinary layout or a missing index row has no page variables, and a
+/// partial index cannot supply them.
+pub fn series_env(layout: &Layout, maps: &[Map]) -> Result<Env, String> {
+    let index = layout.series_index(maps)?;
     let page = || {
         let row = layout.series.as_ref()?.page;
-        let (layer, field) = layout.series_index(maps)?;
+        let (layer, field) = index?;
         Some(std::sync::Arc::new(SeriesPage {
             feature_id: layer.dataset.features.get(row)?.id,
             name: rustgis_map::layout::series_page_name(layer, field, row),
             number: row + 1,
         }))
     };
-    Env { page: page(), ..Env::default() }
+    Ok(Env { page: page(), ..Env::default() })
+}
+
+/// Carries a refused series index through the drawing's existing source-error path.
+pub(crate) fn drawing_series_env(layout: &Layout, maps: &[Map], source_error: &mut Option<String>) -> Option<Env> {
+    series_env(layout, maps).map_err(|error| *source_error = Some(error)).ok()
 }
 
 /// The environment a map frame's features are styled in on the page: `env` (the series page) at
@@ -87,11 +97,13 @@ pub fn frame_style_env(map: &Map, camera: &rustgis_map::Camera, env: &Env) -> En
 /// Map frame `frame`'s map and the environment its features are styled in on `layout`'s current
 /// page ([`series_env`] at [`frame_style_env`]'s scale): what a chart coloured by classes reads its
 /// bars' colours in, so what is said of them matches what is drawn.
-pub fn frame_page_env<'a>(layout: &Layout, maps: &'a [Map], frame: u32) -> Option<(&'a Map, Env)> {
-    let ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } = &layout.element(frame)?.kind else { return None };
-    let m = maps.get(map_index(maps, map)?)?;
+pub fn frame_page_env<'a>(layout: &Layout, maps: &'a [Map], frame: u32) -> Result<Option<(&'a Map, Env)>, String> {
+    let Some(ElementKind::MapFrame { map, center, scale, bearing, pitch, .. }) = layout.element(frame).map(|e| &e.kind) else {
+        return Ok(None);
+    };
+    let Some(m) = map_index(maps, map).and_then(|i| maps.get(i)) else { return Ok(None) };
     let camera = frame_camera(m, *center, *scale, *bearing, *pitch);
-    Some((m, frame_style_env(m, &camera, &series_env(layout, maps))))
+    Ok(Some((m, frame_style_env(m, &camera, &series_env(layout, maps)?))))
 }
 
 /// Largest page drawn, in pixels per side and in all (less in the browser, where memory is
@@ -186,8 +198,16 @@ pub struct PagePending {
 /// [`render`], and whether a frame or legend was drawn while content was still on its way.
 /// The Layout view never waits for legend pictures or cast shadows still being worked out.
 /// Its caller redraws once the missing content lands, on desktop as well as in the browser.
+/// It refuses no cancelled drawing: a table or chart stops reading at a Cancel, so it is not for
+/// a run that installs one.
 pub fn render_pending(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo) -> Result<(Pixmap, PagePending), String> {
     render_page(layout, maps, dpi, info, false, None)
+}
+
+/// [`render_pending`], its frames drawn with the tiles that have come rather than waiting for the
+/// others, which `frames` says: a publication preview, drawn while the window waits.
+pub fn render_preview(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo) -> Result<(Pixmap, PagePending), String> {
+    crate::without_tile_wait(|| render_pending(layout, maps, dpi, info))
 }
 
 /// [`render_pending`], its frames waiting for cast shadows when `wait_shadows` (an export), of
@@ -238,7 +258,7 @@ fn render_pending_inner(
         }
     };
     let mut pending = PagePending::default();
-    let env = series_env(layout, maps);
+    let env = drawing_series_env(layout, maps, source_error)?;
     let pm = draw_page(layout, maps, (info, &env), k, bounds, None, None, (&mut pending, wait_legends), source_error)?.into_pixmap();
     Some((pm, pending))
 }
@@ -273,7 +293,7 @@ fn render_drawing_inner(
     let (w, h, k) = page_geometry(layout, dpi);
     let bounds = tiny_skia::IntRect::from_xywh(0, 0, w, h)?;
     let mut pictured = Vec::new();
-    let env = series_env(layout, maps);
+    let env = drawing_series_env(layout, maps, source_error)?;
     let drawing =
         draw_page(layout, maps, (info, &env), k, bounds, None, Some(&mut pictured), (&mut PagePending::default(), true), source_error)?
             .into_drawing()?;
@@ -335,6 +355,16 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
     let bounds = tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
     Some(bounds.map(|b| (b, k, [x0 / k, y0 / k, (x1 - x0) / k, (y1 - y0) / k])))
 }
+
+/// Whether `at` is on a frame's drawing of `size` pixels, inside its shape's `mask` if it has one.
+fn on_frame(mask: Option<&Mask>, (w, h): (u32, u32), (x, y): (f32, f32)) -> bool {
+    let in_box = (0.0..w as f32).contains(&x) && (0.0..h as f32).contains(&y);
+    // The box first: only a place in it has an index in the mask.
+    in_box && mask.is_none_or(|m| m.data().get(y as usize * w as usize + x as usize).is_some_and(|&a| a >= 128))
+}
+
+/// The size of an extent indicator's number, in points (#3394).
+const EXTENT_NUMBER_SIZE: f32 = 10.0;
 
 /// Draws the selected region with the full layout's frame and dynamic-text context, recorded
 /// when `record` holds a list (see [`render_drawing`]), which gets the names of the frames
@@ -416,6 +446,7 @@ fn draw_page(
         }
     }
     for e in layout.elements.iter().filter(visible) {
+        let _glyph_element = crate::approximations::GlyphElement::new(layout, e);
         // Each element is a layer of the recording, named after it (#1815) and identified by its
         // id: the same layer on every page of a series, whatever other elements draw there.
         pm.layer_with_id(if e.name.trim().is_empty() { e.kind.code() } else { &e.name }, u64::from(e.id));
@@ -428,7 +459,7 @@ fn draw_page(
             ((e.x * k - f64::from(bounds.x())) as f32, (e.y * k - f64::from(bounds.y())) as f32, (e.w * k) as f32, (e.h * k) as f32);
         let Some(r) = Rect::from_xywh(x, y, ew.max(1.0), eh.max(1.0)) else { continue };
         match &e.kind {
-            ElementKind::MapFrame { shape, grid, sections, extent_of, extent_color, extent_width, border_color, border_width, .. } => {
+            ElementKind::MapFrame { shape, grid, sections, border_color, border_width, .. } => {
                 let Some(&(_, mi, cam, fw, fh)) = frame(e.id) else {
                     placeholder(&mut pm, r, "Missing map", ppp);
                     continue;
@@ -442,9 +473,11 @@ fn draw_page(
                 let grid = grid.as_ref().map(|g| (g, layout.decimal_comma));
                 let sections: Vec<_> =
                     sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
-                let over = FrameOver { grid, sections: &sections };
+                let over = FrameOver { grid, sections: &sections, shape: Some(shape) };
                 let mut failed_source = None;
-                let Some(mut frame_pm) = frame_canvas(map, &view, pm.is_recording(), &mut pending.frames, over, &mut failed_source, env)
+                let mut cut_here = false;
+                let Some(mut frame_pm) =
+                    frame_canvas(map, &view, pm.is_recording(), (&mut pending.frames, &mut cut_here), over, &mut failed_source, env)
                 else {
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
@@ -459,20 +492,36 @@ fn draw_page(
                     frame_pm.overflowed() || pm.recorded_cost().saturating_add(frame_pm.recorded_cost()) > crate::vector::max_cost();
                 if frame_pm.is_recording()
                     && too_large
-                    && let Some(pixels) = frame_canvas(map, &view, false, &mut pending.frames, over, &mut None, env)
+                    && let Some(pixels) = frame_canvas(map, &view, false, (&mut pending.frames, &mut cut_here), over, &mut None, env)
                 {
                     frame_pm = pixels;
                     if let Some(list) = record.as_deref_mut() {
                         list.push((e.id, e.name.clone()));
                     }
                 }
-                if let Some(other) = extent_of.and_then(frame)
-                    && let Some(om) = maps.get(other.1)
-                {
-                    let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
-                    if let Some(map) = maps.get(mi) {
-                        let from_globe = om.projection.is_globe();
-                        outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, *extent_color, *extent_width as f32);
+                // Its tile credits' ends cut off, for an export to say ([`cut_credits`]).
+                if cut_here {
+                    credit_cut(e.id, &e.name, &layout.name);
+                }
+                // The extent indicators, in order, a later one over an earlier one.
+                let mut numbers = Vec::new();
+                for (n, i) in e.kind.extent_indicators().into_iter().enumerate() {
+                    if let Some(other) = frame(i.of)
+                        && let Some(om) = maps.get(other.1)
+                    {
+                        let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
+                        if let Some(map) = maps.get(mi) {
+                            let from_globe = om.projection.is_globe();
+                            outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, i.color, i.width as f32);
+                            // Its number's place, for an outline there is (a frame showing the
+                            // whole globe has none): the middle of what that frame shows.
+                            let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));
+                            if e.kind.numbers_extents()
+                                && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, &ring, from_globe))
+                            {
+                                numbers.push((n + 1, i.color, at));
+                            }
+                        }
                     }
                 }
                 // Whole pixels, so the clipped image and its outline line up.
@@ -480,15 +529,40 @@ fn draw_page(
                 let r = Rect::from_xywh(x0, y0, ew.max(1.0), eh.max(1.0)).unwrap_or(r);
                 let path = shape_path(shape, r);
                 let up = (ppp / fppp) as f32;
-                // Shaped frames are clipped by a mask of the frame's own size.
-                if !matches!(shape, FrameShape::Rectangle)
-                    && !frame_pm.is_recording()
+                // A shaped frame's mask, of the frame's own size: it cuts a frame drawn as pixels,
+                // and says which numbers are on the frame.
+                let mask = if !matches!(shape, FrameShape::Rectangle)
+                    && (!frame_pm.is_recording() || !numbers.is_empty())
                     && let Some(p) =
                         path.as_ref().and_then(|p| p.clone().transform(Transform::from_translate(-x0, -y0).post_scale(1.0 / up, 1.0 / up)))
                     && let Some(mut m) = Mask::new(frame_pm.width(), frame_pm.height())
                 {
                     m.fill_path(&p, FillRule::Winding, true, Transform::identity());
-                    frame_pm.pixels().apply_mask(&m);
+                    Some(m)
+                } else {
+                    None
+                };
+                // Their numbers (#3394), over every outline so none crosses one: each in its
+                // outline's colour, where its middle is on this frame, inside its shape. A clear
+                // colour draws none, as it draws no outline, rather than a halo alone.
+                let (cw, ch) = (frame_pm.width(), frame_pm.height());
+                let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
+                // Numbers that would fall on one another (outlines with one centre) are set apart
+                // in a row there, so each outline keeps one that can be told apart (#3528); a row
+                // the frame can't hold whole isn't used. A clear outline, or one whose middle is
+                // off the frame (inside its shape), has no number and no place in a row.
+                let on = |at| on_frame(mask.as_ref(), (cw, ch), at);
+                let drawn: Vec<_> = numbers.into_iter().filter(|&(_, color, was)| color.a() > 0 && on(was)).collect();
+                // A row place fits where the number's whole width is on the frame, not only its centre.
+                let fits = |(x, y): (f32, f32)| on((x, y)) && on((x - 0.6 * size, y)) && on((x + 0.6 * size, y));
+                let apart = set_apart(&drawn.iter().map(|n| n.2).collect::<Vec<_>>(), size, fits);
+                for ((n, color, _), (nx, ny)) in drawn.into_iter().zip(apart) {
+                    text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
+                }
+                if !frame_pm.is_recording()
+                    && let Some(m) = &mask
+                {
+                    frame_pm.pixels().apply_mask(m);
                 }
                 let place = Transform::from_row(up, 0.0, 0.0, up, x0, y0);
                 if frame_pm.is_recording() {
@@ -520,10 +594,11 @@ fn draw_page(
                     );
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
-                north_arrow(&mut pm, r, *style, *fill, *outline, ppp, bearing)
+                let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
+                north_arrow(&mut pm, r, *style, *fill, *outline, face, ppp, bearing)
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)
@@ -541,6 +616,8 @@ fn draw_page(
                 show_no_data,
                 exclude,
                 layer_order,
+                column_breaks,
+                one_row,
                 columns,
                 labels,
                 color,
@@ -551,6 +628,10 @@ fn draw_page(
                 show_counts,
                 subtitle,
                 sizes,
+                patch_width,
+                patch_height,
+                font,
+                font_name,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -579,6 +660,8 @@ fn draw_page(
                         names,
                         exclude,
                         layer_order,
+                        column_breaks,
+                        one_row: *one_row,
                         labels,
                         class_labels,
                         counts: show_counts.shown().then(|| Counts {
@@ -589,6 +672,8 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
+                        patch: Patch::new(*patch_width, *patch_height),
+                        face: legend_face(*font, font_name.as_deref()),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -607,7 +692,7 @@ fn draw_page(
                     }
                 }
             }
-            ElementKind::Colorbar { frame: f, layer, title, orientation, ticks, tick_side, reverse, color } => {
+            ElementKind::Colorbar { frame: f, layer, title, orientation, ticks, tick_side, reverse, color, text_size, decimals } => {
                 let scale = frame(*f)
                     .and_then(|fr| maps.get(fr.1))
                     .and_then(|m| rustgis_map::layout::colorbar_layer(m, layer.as_deref()))
@@ -626,6 +711,8 @@ fn draw_page(
                             reverse: *reverse,
                             comma: layout.decimal_comma,
                             ink: color.unwrap_or(INK),
+                            text_pt: *text_size,
+                            decimals: *decimals,
                         },
                         ppp,
                     ),
@@ -680,12 +767,17 @@ fn draw_page(
                 }
                 None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
             },
-            ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header } => {
-                let ds = frame(*f).and_then(|fr| maps.get(fr.1)).and_then(|m| m.layer_by_name(layer)).map(|l| &l.dataset);
-                match ds {
-                    Some(ds) => {
-                        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header };
-                        table(&mut pm, r, ds, look, *color, ppp)
+            ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header, sort, descending, selected_only } => {
+                // Its rows are read at the frame's scale and on this page, as the frame draws them.
+                let shown = frame(*f).and_then(|&(_, mi, cam, _, _)| {
+                    let m = maps.get(mi)?;
+                    Some((m.layer_by_name(layer)?, frame_style_env(m, &cam, env)))
+                });
+                match shown {
+                    Some((shown, on_frame)) => {
+                        let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
+                        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
+                        table(&mut pm, r, (shown, &on_frame), look, *color, ppp)
                     }
                     None => placeholder(&mut pm, r, "Table", ppp),
                 }
@@ -786,9 +878,14 @@ fn draw_page(
 
 /// `stroke` dashed along `path` by an element's pattern (points, at `ppp` pixels a point), as a
 /// line layer's stroke is ([`crate::dash_steps`]): solid when it has none, or when the pattern is
-/// under a pixel a round or would cut the path into too many dashes.
+/// under a pixel a round or would cut the path into too many dashes, which is counted as a line
+/// layer's is ([`crate::approximations::dashes_drawn_solid`]) and said with the page.
 fn dashed(stroke: Stroke, dash: Option<&rustgis_map::symbology::Dash>, ppp: f64, path: &tiny_skia::Path) -> Stroke {
+    let asked = dash.is_some();
     let dash = dash.and_then(|d| crate::dash_steps(d, ppp as f32, path)).and_then(|steps| tiny_skia::StrokeDash::new(steps, 0.0));
+    if asked && dash.is_none() {
+        crate::approximations::dashes_drawn_solid();
+    }
     Stroke { dash, ..stroke }
 }
 
@@ -1050,6 +1147,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_no_data: false,
             exclude: Vec::new(),
             layer_order: Default::default(),
+            column_breaks: Default::default(),
+            one_row: false,
             columns,
             labels: BTreeMap::new(),
             color: None,
@@ -1060,6 +1159,10 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            font: Default::default(),
+            font_name: None,
         };
         f(&mut kind);
         l.add("Legend", at, kind);
@@ -1236,3 +1339,7 @@ pub(crate) fn pin_mismatches(what: &str, got: &[(String, u64)], pinned: &[u64]) 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "layout/extent_tests.rs"]
+mod extent_tests;

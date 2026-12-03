@@ -1083,7 +1083,8 @@ fn geoparquet_refuses_dictionary_counts_its_page_cannot_hold() {
     let md = md.into_builder().set_row_groups(groups).build();
     ::parquet::file::metadata::ParquetMetaDataWriter::new(&mut bytes, &md).finish().unwrap();
     let error = crate::io::read_layers("x.parquet", &bytes).err().unwrap().to_string();
-    assert!(error.contains("dictionary page says it holds 2000000000 values"), "{error}");
+    // The refusal names the column, so a file of several is told apart.
+    assert!(error.contains("column geometry: a dictionary page says it holds 2000000000 values"), "{error}");
 }
 
 #[test]
@@ -3148,7 +3149,7 @@ fn geojson_crs_is_read_only_from_the_feature_collection() {
 }
 
 #[test]
-fn geojson_features_that_cant_be_converted_are_skipped_and_counted() {
+fn geojson_features_that_cant_be_converted_are_kept_and_said() {
     // A coordinate the declared system can't convert (UTM 1e9 m east), or converts to beyond
     // longitude/latitude (Web Mercator 1e9 m east is longitude 8983°): the feature is kept as the
     // file holds it, said, and doesn't draw; nothing was lost, so a projection can still be
@@ -4112,6 +4113,7 @@ fn geoparquet_columns_not_kept_or_read_as_numbers_are_said() {
     // Read in place: the source's notes, which adding the layer gives as notices.
     let src = open_path(&path, None).unwrap();
     let info = src.info();
+    assert_eq!(info.notes[0].loss, Some(crate::loss::LossCode::DroppedColumn));
     assert_eq!(info.notes.texts().collect::<Vec<_>>(), vec![left_out.to_string()]);
     let names: Vec<&str> = info.fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["name", "seen", "logged", "day"]);
@@ -4160,6 +4162,7 @@ fn flatgeobuf_binary_columns_are_said_and_left_out() {
     let note = "1 column of a type RustGIS has no field for was left out: blob (binary)";
     let src = open_path(&path, None).unwrap();
     assert_eq!(src.info().notes.texts().collect::<Vec<_>>(), vec![note.to_string()]);
+    assert_eq!(src.info().notes[0].loss, Some(crate::loss::LossCode::DroppedColumn));
     let names: Vec<&str> = src.info().fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["name", "value"]);
     let (ds, report) = materialize(src.as_ref()).unwrap();
@@ -4194,7 +4197,10 @@ fn geopackage_blob_columns_are_said_and_left_out() {
         let bytes = Shared(Arc::new(std::fs::read(path).unwrap()));
         let mem = gpkg_mem::GpkgMemSource::open_shared(bytes, None).unwrap();
         let sql = open_path(path, None).unwrap();
-        let said = |s: &dyn FeatureSource| s.info().notes.texts().map(str::to_string).collect::<Vec<_>>();
+        let said = |s: &dyn FeatureSource| {
+            assert!(s.info().notes.iter().all(|n| n.loss == Some(crate::loss::LossCode::DroppedColumn)));
+            s.info().notes.texts().map(str::to_string).collect::<Vec<_>>()
+        };
         assert_eq!(said(&mem), said(sql.as_ref()), "the browser's reader says what the desktop's does");
         let fields: Vec<String> = sql.info().fields.iter().map(|f| f.name.clone()).collect();
         assert_eq!(mem.info().fields, sql.info().fields);
@@ -4665,7 +4671,14 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
     }
     let to = |mode, name: Option<&str>| GpkgTable { mode, name: name.map(String::from) };
     let written = write_path_to(&permits, &path, Crs::LonLat, &to(GpkgMode::AddTable, None)).unwrap();
-    assert_eq!(written, (0, Some(GpkgWritten { table: "permits".into(), replaced: false, dependents: vec![] }), Vec::new()));
+    assert_eq!(
+        written,
+        (
+            0,
+            Some(GpkgWritten { table: "permits".into(), replaced: false, dependents: vec![], declaration_changes: Default::default() }),
+            Vec::new()
+        )
+    );
     rusqlite::Connection::open(&path).unwrap().execute_batch("INSERT INTO gpkg_ogr_contents VALUES ('permits', 3)").unwrap();
     assert_eq!(gpkg_tables(&path), ["owners", "parcels", "permits"]);
     // The file's own trigger on its contents didn't run.
@@ -4711,7 +4724,15 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
         .execute("UPDATE gpkg_contents SET last_change = '2999-01-01T00:00:00.000Z' WHERE table_name = 'permits'", [])
         .unwrap();
     let replaced = write_path_to(&fewer, &path, Crs::WebMercator, &to(GpkgMode::ReplaceTable, None)).unwrap();
-    assert_eq!(replaced.1, Some(GpkgWritten { table: "permits".into(), replaced: true, dependents: vec!["recent_permits".into()] }));
+    assert_eq!(
+        replaced.1,
+        Some(GpkgWritten {
+            table: "permits".into(),
+            replaced: true,
+            dependents: vec!["recent_permits".into()],
+            declaration_changes: Default::default()
+        })
+    );
     assert_eq!(stamp(&path), "2999-01-01T00:00:00.001Z");
     assert_eq!(gpkg_tables(&path), ["owners", "parcels", "permits"]);
     let s = open_path(&path, Some("permits")).unwrap();
@@ -4730,11 +4751,22 @@ fn geopackage_export_adds_and_replaces_tables_and_keeps_the_others() {
     drop(c);
     // A second table in that system reuses its entry.
     let more = write_path_to(&fewer, &path, Crs::WebMercator, &to(GpkgMode::AddTable, Some("permits_2027"))).unwrap();
-    assert_eq!(more.1, Some(GpkgWritten { table: "permits_2027".into(), replaced: false, dependents: vec![] }));
+    assert_eq!(
+        more.1,
+        Some(GpkgWritten { table: "permits_2027".into(), replaced: false, dependents: vec![], declaration_changes: Default::default() })
+    );
     // Its spatial index triggers mention `permits` within their own table's name, but don't use
     // it, so replacing `permits` again names only the view.
     let again = write_path_to(&fewer, &path, Crs::WebMercator, &to(GpkgMode::ReplaceTable, Some("permits"))).unwrap();
-    assert_eq!(again.1, Some(GpkgWritten { table: "permits".into(), replaced: true, dependents: vec!["recent_permits".into()] }));
+    assert_eq!(
+        again.1,
+        Some(GpkgWritten {
+            table: "permits".into(),
+            replaced: true,
+            dependents: vec!["recent_permits".into()],
+            declaration_changes: Default::default()
+        })
+    );
     // Replacing a table not there (a misspelt name) is refused rather than adding one.
     let e = write_path_to(&fewer, &path, Crs::LonLat, &to(GpkgMode::ReplaceTable, Some("permit"))).unwrap_err().to_string();
     assert!(e.contains("no table permit to replace"), "{e}");
@@ -5646,6 +5678,31 @@ fn parquet_geometry_column_is_charged_with_the_fields() {
     assert_eq!(source.read(&whole).unwrap().features.len(), 20);
 }
 
+/// The rows a read keeps count against the budget across row groups too: groups that each fit
+/// it, together over it, are refused with a way out; a budget they fit in reads them all.
+#[test]
+fn parquet_read_holds_the_rows_it_keeps_to_the_budget() {
+    let p = dir().join("decoded-total.parquet");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("label", FieldType::Text)]);
+    for i in 0..20 {
+        ds.push(Some(Geometry::Point(Coord::new(-81.0, 0.0))), vec![Value::Text(format!("{}{i:02}", "x".repeat(1024)))]);
+    }
+    // Ten row groups of two rows, about 2 KiB of text each.
+    write_encoded_parquet_fixture(&ds, &p, 2, false, FixturePages::default());
+    let whole = Request { extent: None, limit: 100, own: None };
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(8 << 10);
+    // A whole read, and one of an extent whose rows are tested before their attributes are read.
+    let bounded = Request { extent: Some(Extent::new(-84.0, -1.0, -78.0, 1.0)), limit: 100, own: None };
+    for req in [&whole, &bounded] {
+        let error = source.read(req).unwrap_err().to_string();
+        assert!(error.contains("features kept up to row group") && error.contains("choose a smaller view or a lower limit"), "{error}");
+    }
+    let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(64 << 10);
+    for req in [&whole, &bounded] {
+        assert_eq!(source.read(req).unwrap().features.len(), 20);
+    }
+}
+
 /// A read takes only some rows of a column chunk far bigger than the budget: it is the rows taken
 /// and the size of a page that count, not the chunk's, so a view or a sample still reads (#2913).
 #[test]
@@ -6550,6 +6607,40 @@ fn geoparquet_field_range_refuses_unsigned_and_missing_statistics() {
     assert!(i128::from(big) <= hi as i128 && lo as i128 <= -i128::from(big), "{lo} {hi}");
 }
 
+/// A GeoParquet's decimal attribute whose values pass 2^53 before the scale is said to be read
+/// rounded; one within says nothing (#3539).
+#[test]
+fn geoparquet_decimals_past_2_53_are_said_to_be_read_rounded() {
+    use ::parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use ::parquet::file::writer::SerializedFileWriter;
+    let rounded = |values: [i64; 2]| -> Vec<String> {
+        let schema =
+            ::parquet::schema::parser::parse_message_type("message m { REQUIRED BINARY geometry; REQUIRED INT64 price (DECIMAL(18,2)); }")
+                .unwrap();
+        let mut bytes = Vec::new();
+        let mut w = SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::default()).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+        let geom = ByteArray::from(wkb::encode(&Geometry::Point(Coord::new(0.0, 0.0))));
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>().write_batch(&[geom.clone(), geom], None, None).unwrap();
+        col.close().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>().write_batch(&values, None, None).unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+        w.close().unwrap();
+        let source = parquet::ParquetSource::open_bytes(bytes, "m").unwrap();
+        source.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::ChangedRounded)).map(|n| n.text.clone()).collect()
+    };
+    assert_eq!(
+        rounded([-(1 << 53) - 1, 5]),
+        [
+            "1 decimal column may be read rounded ('price'): a number field holds whole numbers exactly only up to 2^53 (9007199254740992), before the decimal point is placed"
+        ]
+    );
+    assert_eq!(rounded([12_345, -50]), Vec::<String>::new());
+}
+
 /// Row groups whose statistics hold their smallest and largest value in order are joined; one that
 /// gives them reversed leaves the range unknown, whatever the others give.
 #[test]
@@ -6651,7 +6742,7 @@ fn geopackage_index_holds_each_placed_feature_and_repeats() {
 
 /// The spatial index of a GeoPackage lists exactly the features with a place, for a layer with
 /// none, one of only null and empty geometries, a table added to a file that has another, and one
-/// replaced there (and a point layer that turns out to hold multipoints, which restarts the export).
+/// replaced there (and a point layer that holds multipoints).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn geopackage_index_lists_only_features_with_a_place() {
@@ -6788,4 +6879,77 @@ fn a_streamed_geopackage_loads_its_index_in_runs() {
     let placed: Vec<i64> = (1..=2500).filter(|i| (i - 1) % 10 != 0).collect();
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), placed, "one entry for each feature with a place");
     assert_eq!(nodes, read(&files[1]).1, "the same layer builds the same index");
+}
+
+/// The plain table of #3539: a code, a rate, a name, a flag, a day and a moment, with no geometry.
+fn plain_parquet_table(rows: i64) -> Dataset {
+    let fields = vec![
+        Field::new("code", FieldType::Integer),
+        Field::new("rate", FieldType::Double),
+        Field::new("name", FieldType::Text),
+        Field::new("open", FieldType::Boolean),
+        Field::new("day", FieldType::Date),
+        Field::new("at", FieldType::DateTime),
+    ];
+    let mut ds = Dataset::new("srag", crate::GeometryType::None, fields);
+    for i in 0..rows {
+        let attrs = vec![
+            Value::Int(3_106_200 + i),
+            Value::Float(0.5 * i as f64),
+            Value::Text(format!("m{i}")),
+            Value::Bool(i % 2 == 0),
+            Value::Date(crate::Date::from_days(20_727 + i).unwrap()),
+            Value::DateTime(crate::DateTime::local(1_790_856_000_000_000 + i * 1_000_000).unwrap()),
+        ];
+        ds.features.push(crate::Feature { id: i as u64 + 1, geometry: None, attrs });
+    }
+    ds
+}
+
+/// A Parquet file with no geometry column opens as a standalone table: no geometry, every
+/// column with its type and every row (#3539).
+#[test]
+fn parquet_without_a_geometry_column_opens_as_a_table() {
+    let ds = plain_parquet_table(5);
+    let bytes = parquet::write(&ds).unwrap();
+    let src = open_bytes("srag.parquet", bytes, None).unwrap();
+    assert_eq!(src.info().geometry_type, crate::GeometryType::None);
+    assert_eq!(src.info().fields, ds.fields);
+    assert_eq!(src.info().count, Some(5));
+    let (table, _) = materialize(src.as_ref()).unwrap();
+    assert_eq!(table.geometry_type, crate::GeometryType::None);
+    assert_eq!(table.fields, ds.fields);
+    let rows: Vec<&Vec<Value>> = table.features.iter().map(|f| &f.attrs).collect();
+    assert_eq!(rows, ds.features.iter().map(|f| &f.attrs).collect::<Vec<_>>());
+    assert!(table.features.iter().all(|f| f.geometry.is_none()));
+}
+
+/// A file whose GeoParquet metadata names a geometry column it hasn't still fails as it did, and a
+/// GeoParquet still opens as a layer (#3539).
+#[test]
+fn parquet_naming_a_missing_geometry_column_still_fails() {
+    use ::parquet::data_type::Int64Type;
+    use ::parquet::file::metadata::KeyValue;
+    use ::parquet::file::{properties::WriterProperties, writer::SerializedFileWriter};
+    let schema = ::parquet::schema::parser::parse_message_type("message m { REQUIRED INT64 code; }").unwrap();
+    let geo = r#"{"version":"1.1.0","primary_column":"geom","columns":{"geom":{"encoding":"WKB"}}}"#;
+    let props = WriterProperties::builder().set_key_value_metadata(Some(vec![KeyValue::new("geo".into(), geo.to_string())])).build();
+    let mut bytes = Vec::new();
+    let mut w = SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::new(props)).unwrap();
+    let mut rg = w.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    col.typed::<Int64Type>().write_batch(&[1, 2], None, None).unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    w.close().unwrap();
+    let error = open_bytes("named.parquet", bytes, None).err().expect("a missing named geometry column is an error").to_string();
+    assert!(error.contains("no column 'geom'"), "{error}");
+
+    let mut points = Dataset::new("pts", crate::GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    points.features.push(crate::Feature { id: 1, geometry: Some(Geometry::Point(Coord::new(1.0, 2.0))), attrs: vec![Value::Int(7)] });
+    let src = open_bytes("pts.parquet", parquet::write(&points).unwrap(), None).unwrap();
+    assert_eq!((src.info().format, src.info().geometry_type), ("GeoParquet", crate::GeometryType::Point));
+    let batch = src.read(&Request::all()).unwrap();
+    assert_eq!(batch.features[0].attrs, [Value::Int(7)]);
+    assert!(batch.features[0].geometry.is_some());
 }

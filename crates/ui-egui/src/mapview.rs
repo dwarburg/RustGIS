@@ -306,9 +306,14 @@ pub struct MapView {
     /// The label being moved with the Move Label tool.
     moving_label: Option<MovingLabel>,
     sketch: Vec<Coord>,
+    sketch_class: Option<crate::annotation_classes::SketchClass>,
     selection_gesture: Option<SelectionGesture>,
     radius_preview: Option<(Coord, f64, Vec<Option<Pos2>>)>,
     radius_text: String,
+    /// The selection mode and input time of the last click that selected with a typed radius: the
+    /// second click of a double-click right after it selects again only with another mode (Shift
+    /// then Ctrl, say).
+    radius_click: Option<(&'static str, f64)>,
     radius_imperial: bool,
     /// A finished measurement stays on screen until the next click.
     sketch_done: bool,
@@ -461,9 +466,11 @@ impl Default for MapView {
             drag: None,
             moving_label: None,
             sketch: Vec::new(),
+            sketch_class: None,
             selection_gesture: None,
             radius_preview: None,
             radius_text: String::new(),
+            radius_click: None,
             radius_imperial: false,
             sketch_done: false,
             split_mode: false,
@@ -684,6 +691,7 @@ impl MapView {
     /// Drops unfinished map sketches, selection shapes and node previews without committing them.
     pub fn cancel_sketch(&mut self) {
         self.sketch.clear();
+        self.sketch_class = None;
         self.sketch_done = false;
         self.sketch_full_said = false;
         if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius)) {
@@ -862,7 +870,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     app.map.pictures.forget_if_cleared(rustgis_engine::render::rustgis_tiles::cache::clears());
     app.map.follow_project(app.session.opened);
     let t = Tokens::get(ui.ctx());
-    crate::modelbuilder::follow_view(app);
+    crate::modeldesigner::follow_view(app);
     // A shell with its own interface (the touch interface) switches views itself.
     if app.chrome.is_none() {
         view_tabs(app, ui, &t);
@@ -871,7 +879,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     crate::vertexedit::cancel_stale_drag(app);
     crate::vertexedit::say_unplaced(app);
     if app.mb.shown() {
-        crate::modelbuilder::show(app, ui);
+        crate::modeldesigner::show(app, ui);
         return;
     }
     if app.session.active_layout.is_some() {
@@ -1529,6 +1537,9 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         && interacting
         && !hold
         && !app.map.motion_dropped
+        // The frame that just came back was declined by the GPU: a new GPU job now would only be
+        // declined again and thrown away.
+        && !declined_now
         && (motion.is_some() || gpu_vector)
         // The scene on screen follows the camera while its successor is drawn.
         && (!gpu_vector || (cam_only && app.map.gpu_frame.as_ref().is_some_and(|f| !f.has_images && f.follows(&cam))))
@@ -2006,7 +2017,7 @@ fn say_approximations(app: &mut RustGisApp) {
     let relays = [&app.map.tilt_settle.relay, &app.map.motion_frame.relay, &app.map.tilt_drape.relay];
     for (kind, e) in rustgis_engine::render::take_approximations(&relays) {
         if app.map.tile_errors.insert(rustgis_engine::render::notice_key(&kind)) {
-            app.session.warn(e);
+            app.session.say_warning(e);
         }
     }
 }
@@ -2546,6 +2557,16 @@ fn pan(app: &mut RustGisApp, dx: f64, dy: f64, w: f64, h: f64) {
     }
 }
 
+/// The same drag pans while annotating and changes the viewing angle otherwise.
+fn navigation_drag(app: &mut RustGisApp, delta: egui::Vec2, w: f64, h: f64) {
+    if crate::annotation::planar_navigation(app) {
+        pan(app, f64::from(delta.x), f64::from(delta.y), w, h);
+    } else {
+        turn_by(app, f64::from(delta.x) * 0.8);
+        tilt_by(app, -f64::from(delta.y) * 0.5);
+    }
+}
+
 /// Turns the map or the globe by `degrees` about the view's centre.
 fn turn_by(app: &mut RustGisApp, degrees: f64) {
     let cam = &mut app.session.map_mut().camera;
@@ -2757,7 +2778,19 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
         }
         return;
     }
-    if tool == Tool::SelectRadius && resp.clicked() && !app.map.radius_text.trim().is_empty() {
+    // A double-click's second click selects again only when its mode changed (egui's double-click
+    // doesn't look at the modifiers); with the same mode it would add a second, identical step.
+    // Only a radius click within the double-click delay counts, so a mode kept from an older click
+    // (another tool, a refused radius) never skips one.
+    let mode = selection_mode(ui);
+    let now = ui.input(|i| i.time);
+    // egui times a double-click from the first release to the second press; twice its delay
+    // covers the second click's own length.
+    let window = 2.0 * ui.ctx().options(|o| o.input_options.max_double_click_delay);
+    let repeated = resp.double_clicked() && app.map.radius_click.is_some_and(|(was, at)| was == mode && now - at <= window);
+    if tool == Tool::SelectRadius && resp.clicked() && !repeated && !app.map.radius_text.trim().is_empty() {
+        // Kept only once the selection is sent below: a refused radius leaves none.
+        app.map.radius_click = None;
         let result = (|| {
             let radius = crate::measure_units::parse_distance(&app.map.radius_text, app.ui.measurement_imperial)?;
             let Some(radius) = radius else {
@@ -2770,7 +2803,8 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
             let center = selection_coord(app, rect, point, &Flat::of(&app.session.map().projection))?;
             radius_outline(app, rect, center, radius)?;
             // The app dispatcher reports command failures; only pre-dispatch errors escape here.
-            let _ = app.run("select.byRadius", json!({"lon":center.x,"lat":center.y,"radius":radius,"mode":selection_mode(ui)}));
+            let _ = app.run("select.byRadius", json!({"lon":center.x,"lat":center.y,"radius":radius,"mode":mode}));
+            app.map.radius_click = Some((mode, now));
             Ok(())
         })();
         app.map.cancel_sketch();
@@ -2778,6 +2812,10 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
             app.session.notify(error, true);
         }
         return;
+    }
+    // The mode kept is only ever the last click's that selected by radius.
+    if resp.clicked() {
+        app.map.radius_click = None;
     }
     // Both drag tools consume ordinary clicks and double-clicks without identifying or zooming.
     if resp.double_clicked() {
@@ -3015,6 +3053,11 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         app.map.kept_lonlat = Some((c, app.session.map().instance_id(), app.session.opened));
     }
     let tool = app.session.tool;
+    // A radius click's mode is for the next click of a typed-radius double-click only: any other
+    // tool ends it (a click the radius branch doesn't take ends it there).
+    if tool != Tool::SelectRadius {
+        app.map.radius_click = None;
+    }
     if resp.secondary_clicked()
         && let Some(c) = resp.interact_pointer_pos().and_then(|p| screen_to_lonlat(app, rect, p))
     {
@@ -3107,6 +3150,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             ui.ctx().request_repaint();
         }
     }
+    let planar_navigation = crate::annotation::planar_navigation(app);
     // Arrow keys pan; Shift+Left and Shift+Right turn the map, Shift+Up and Shift+Down tilt it
     // (as in MapLibre). With Alt or Mod held the arrows are shortcuts (Alt+Shift+arrows move the
     // active layer in the Layers pane's outline, #836), not map moves. With the attribute table
@@ -3120,7 +3164,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             // Ninety degrees a second, whatever the frame rate.
             let step = (f64::from(i.stable_dt) * 90.0).clamp(0.0, 15.0);
-            if i.modifiers.shift {
+            if i.modifiers.shift && !planar_navigation {
                 if i.key_down(egui::Key::ArrowLeft) {
                     turn -= step;
                 }
@@ -3163,15 +3207,18 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     }
 
     let shift = ui.input(|i| i.modifiers.shift);
-    let middle = ui.input(|i| i.pointer.middle_down() || (matches!(tool, Tool::RotatedBox | Tool::Circle) && i.key_down(egui::Key::Space)));
+    let annotation_click = app.ui.right == Some(crate::RightPane::Annotation)
+        && matches!(tool, Tool::Explore | Tool::Select | Tool::CreatePoint | Tool::CreatePolygon);
+    let middle = ui.input(|i| {
+        i.pointer.middle_down() || ((matches!(tool, Tool::RotatedBox | Tool::Circle) || annotation_click) && i.key_down(egui::Key::Space))
+    });
     let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     // Dragging with the right button turns the map or the globe (to the right turns it
     // clockwise) and tilts it (up tilts it further), as in MapLibre.
     if resp.dragged_by(egui::PointerButton::Secondary) {
         let d = resp.drag_delta();
         if d != egui::Vec2::ZERO {
-            turn_by(app, d.x as f64 * 0.8);
-            tilt_by(app, -d.y as f64 * 0.5);
+            navigation_drag(app, d, w, h);
             app.map.camera_moved = true;
             app.map.last_interaction = time;
         }
@@ -3221,7 +3268,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 Tool::Explore if crate::pluginpanel::picks_box(app) => DragKind::Box,
                 Tool::Explore if shift => DragKind::Box,
                 // Ctrl+drag turns and tilts the map, as the right button does.
-                Tool::Explore if ctrl => DragKind::Turn,
+                Tool::Explore if ctrl && !planar_navigation => DragKind::Turn,
                 Tool::Explore => DragKind::Pan,
                 Tool::Select | Tool::ZoomIn => DragKind::Box,
                 t if drag_shape(t).is_some() => DragKind::Sketch,
@@ -3358,8 +3405,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     if let Some((_, DragKind::Turn)) = app.map.drag {
         let d = resp.drag_delta();
         if d != egui::Vec2::ZERO {
-            turn_by(app, d.x as f64 * 0.8);
-            tilt_by(app, -d.y as f64 * 0.5);
+            navigation_drag(app, d, w, h);
             app.map.camera_moved = true;
             app.map.last_interaction = time;
         }
@@ -3453,6 +3499,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         app.map.last_interaction = time - 1.0;
     }
 
+    // Space-click navigates without placing a point, adding a vertex or opening a popup.
+    if annotation_click && middle && (resp.clicked() || resp.double_clicked()) {
+        return;
+    }
     // Clicks.
     if resp.double_clicked() {
         if matches!(tool, Tool::Measure | Tool::MeasureArea) || tool.draws_edit() || vertex_shape(tool) {
@@ -3530,6 +3580,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             return;
         }
+        if crate::annotation::click(app, c, ui.input(|i| i.modifiers)) {
+            return;
+        }
         // Sketch vertices snap to features when snapping is on.
         let c = if tool.creates() || tool.draws_edit() || matches!(tool, Tool::Graphic(_) | Tool::Measure | Tool::MeasureArea) {
             snapped(app, c)
@@ -3581,16 +3634,24 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             Tool::EditVertices => crate::vertexedit::click(app, rect, p, c, shift),
             Tool::RotatedBox => {
                 if !middle {
-                    crate::boxedit::click(app, c, shift, ui.input(|i| i.modifiers.alt));
+                    let (command, alt) = ui.input(|i| (i.modifiers.command, i.modifiers.alt));
+                    crate::boxedit::click(app, c, shift, command, alt);
+                    if !ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+                        crate::annotation::selected_tool(app);
+                    }
                 }
             }
             Tool::Circle => {
                 if !middle {
-                    crate::circleedit::click(app, c, shift, ui.input(|i| i.modifiers.alt));
+                    let (command, alt) = ui.input(|i| (i.modifiers.command, i.modifiers.alt));
+                    crate::circleedit::click(app, c, shift, command, alt);
+                    if !ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+                        crate::annotation::selected_tool(app);
+                    }
                 }
             }
             Tool::CreatePoint => {
-                let _ = app.run("edit.addFeature", with_template(app, json!({"geometry": {"type": "Point", "coordinates": [c.x, c.y]}})));
+                create_point(app, c);
             }
             Tool::Graphic("point") => finish_graphic(app, "point", vec![c]),
             // Placed, selected and open in the Format pane, as a layout's text (#516).
@@ -3657,7 +3718,8 @@ fn finish_sketch(app: &mut RustGisApp) {
             if let Some(f) = coords.first().copied() {
                 coords.push(f);
             }
-            let _ = app.run("edit.addFeature", with_template(app, json!({"geometry": {"type": "Polygon", "coordinates": [coords]}})));
+            let sketch = app.map.sketch_class.take();
+            insert_annotation(app, json!({"type":"Polygon","coordinates":[coords]}), sketch);
             app.map.cancel_sketch();
         }
         Tool::CutPolygon | Tool::Reshape if pts.len() >= 2 => {
@@ -3679,6 +3741,15 @@ fn finish_sketch(app: &mut RustGisApp) {
 /// Adds a clicked vertex to the sketch: along the edge from the last vertex when Trace finds one,
 /// and never past the drawn-line limit of Cut Polygon and Reshape (a notice says so).
 fn add_vertex(app: &mut RustGisApp, tool: Tool, c: Coord) {
+    if tool == Tool::CreatePolygon && app.map.sketch.is_empty() && app.ui.right == Some(crate::RightPane::Annotation) {
+        match crate::annotation_classes::SketchClass::capture(app) {
+            Ok(captured) => app.map.sketch_class = Some(captured),
+            Err(error) => {
+                app.session.notify(error, true);
+                return;
+            }
+        }
+    }
     let limit = rustgis_engine::cmd::design::MAX_LINE;
     let capped = matches!(tool, Tool::CutPolygon | Tool::Reshape);
     if capped && app.map.sketch.len() >= limit {
@@ -3727,6 +3798,47 @@ fn snapped(app: &mut RustGisApp, c: Coord) -> Coord {
     match app.session.run("edit.snap", &json!({"lon": c.x, "lat": c.y})) {
         Ok(v) => Coord::new(v["lon"].as_f64().unwrap_or(c.x), v["lat"].as_f64().unwrap_or(c.y)),
         Err(_) => c,
+    }
+}
+
+pub(crate) fn cancel_stale_annotation(app: &mut RustGisApp) {
+    if let Some(reason) = app.map.sketch_class.as_ref().and_then(|sketch| sketch.check_target(app).err()) {
+        app.map.cancel_sketch();
+        app.session.notify(reason, false);
+    }
+}
+
+fn create_point(app: &mut RustGisApp, c: Coord) {
+    let sketch = if app.ui.right == Some(crate::RightPane::Annotation) {
+        match crate::annotation_classes::SketchClass::capture(app) {
+            Ok(captured) => Some(captured),
+            Err(error) => {
+                app.session.notify(error, true);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    insert_annotation(app, json!({"type":"Point","coordinates":[c.x,c.y]}), sketch);
+}
+
+fn insert_annotation(app: &mut RustGisApp, geometry: Value, sketch: Option<crate::annotation_classes::SketchClass>) {
+    let started_in_edit = sketch.is_none() && app.ui.right == Some(crate::RightPane::Annotation) && app.session.tool == Tool::CreatePolygon;
+    let params = if let Some(sketch) = sketch {
+        match sketch.attributes(app) {
+            Ok(attributes) => json!({"geometry":geometry,"attributes":attributes}),
+            Err(error) => {
+                app.session.notify(error, true);
+                return;
+            }
+        }
+    } else {
+        json!({"geometry":geometry})
+    };
+    if app.run("edit.addFeature", with_template(app, params)).is_ok() && started_in_edit {
+        app.session
+            .notify(tl!("This polygon was started in Edit. To apply the active class, choose Assign to selected annotation."), false);
     }
 }
 
@@ -4093,8 +4205,13 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     // A plugin's pick waiting for the map says what it waits for instead.
     let hint = crate::pluginpanel::pick_hint(app).or_else(|| hint.filter(|_| !measuring).map(|h| tl!(h).to_string()));
     if let Some(h) = hint {
-        let g = p.layout_no_wrap(h, regular(12.0), Color32::WHITE);
-        let bg = Rect::from_center_size(pos2(rect.center().x, rect.max.y - 26.0), g.size() + vec2(22.0, 10.0));
+        // Clear of the scale bar at the bottom left: between it and the same room on the right,
+        // wrapped to fit; on a map too narrow for that, above it.
+        let room = rect.width() - 2.0 * SCALE_BAR_ROOM;
+        let (wrap, bottom) = if room >= 160.0 { (room - 22.0, rect.max.y - 13.5) } else { (rect.width() - 62.0, rect.max.y - 48.0) };
+        let g = p.layout(h, regular(12.0), Color32::WHITE, wrap.max(60.0));
+        let size = g.size() + vec2(22.0, 10.0);
+        let bg = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, bottom - size.y), size);
         p.rect_filled(bg, CornerRadius::same(12), Color32::from_black_alpha(160));
         p.galley(bg.center() - g.size() / 2.0, g, Color32::WHITE);
     }
@@ -4185,6 +4302,10 @@ fn scale_bar(app: &RustGisApp, p: &egui::Painter, rect: Rect, t: &Tokens) {
         t.text,
     );
 }
+
+/// How far from the map's left edge the scale bar reaches at most, with a gap: its bar is up to 130
+/// points long, from 18 in, on a background 10 wider.
+const SCALE_BAR_ROOM: f32 = 168.0;
 
 /// The shortest map with room for the north arrow (top left, to 51 points down) and the scale
 /// bar (its 42 points at the bottom left) apart.
@@ -4842,18 +4963,31 @@ fn navigator(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t
 /// Width of the New Map button after the view tabs.
 const NEW_TAB_W: f32 = 22.0;
 
-/// ModelBuilder's view tab, while it is open: its model's name.
+/// Model Designer's view tab, while it is open: its model's name.
 fn model_tab_name(app: &RustGisApp) -> Option<String> {
     app.mb.open.then(|| if app.mb.name.trim().is_empty() { tl!("Untitled model").to_string() } else { app.mb.name.trim().to_string() })
 }
 
-/// A view tab's width: its name, icon, padding and close button.
-fn view_tab_w(ui: &Ui, name: &str) -> f32 {
-    crate::widgets::text_w(ui, name, regular(12.0)) + 46.0 + TAB_CLOSE_W
+/// A view tab's width: its name, icon, padding and close button, but no wider than `most`, the
+/// strip, so a map too narrow for the whole name still shows the tab (its name cut short).
+fn view_tab_w(ui: &Ui, name: &str, most: f32) -> f32 {
+    (crate::widgets::text_w(ui, name, regular(12.0)) + 46.0 + TAB_CLOSE_W).min(most)
 }
 
-/// The next view tab's place in the row, `w` wide, below the strip's top margin.
-fn next_view_tab(ui: &mut Ui, w: f32) -> Rect {
+/// A view tab's name after its icon, cut short with an ellipsis where the tab is too narrow for it.
+fn paint_tab_name(ui: &Ui, tr: Rect, name: &str, is: bool, t: &Tokens) {
+    let (font, color) = if is { (semibold(12.0), t.text) } else { (regular(12.0), t.text_dim) };
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font, color);
+    // From after the icon to a gap before the close button: a little more than the name measured
+    // in the regular face, as the tab in view draws it in semibold.
+    job.wrap = egui::text::TextWrapping::truncate_at_width((tr.width() - 28.0 - TAB_CLOSE_W - 6.0).max(0.0));
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(pos2(tr.min.x + 28.0, tr.center().y - galley.size().y / 2.0), galley, color);
+}
+
+/// Takes the next view tab's room in the row, `w` wide, and returns its rectangle below the
+/// strip's top margin.
+fn alloc_view_tab(ui: &mut Ui, w: f32) -> Rect {
     let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
     Rect::from_min_max(pos2(r.min.x, r.min.y + 4.0), r.max)
 }
@@ -4881,7 +5015,7 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let tabs = tabs.chain(p.layouts.iter().enumerate().map(|(i, l)| ((1, i), &l.name))).chain(model.iter().map(|n| ((2, 0), n)));
     let (mut start, mut span) = (0.0, (0.0, 0.0));
     for (tab, n) in tabs {
-        let w = view_tab_w(ui, n) + 2.0;
+        let w = view_tab_w(ui, n, room) + 2.0;
         if tab == in_view {
             span = (start, w);
         }
@@ -4897,7 +5031,7 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let strip_area = crate::ribbon::arrow_scroll_area(&mut tabs_ui, t, "view_tabs", area, tips, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-            close = view_tab_row(app, ui, t, follow);
+            close = view_tab_row(app, ui, t, follow, room);
         });
     });
     crate::widgets::yield_touch_drag(ui.ctx(), strip_area);
@@ -4918,16 +5052,16 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// The view tabs in a row: maps, layouts, then ModelBuilder. The one in view scrolls into sight
-/// while `follow` says so. The map or layout whose close button was clicked, to confirm.
-fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> Option<Deletion> {
+/// The view tabs in a row: maps, layouts, then Model Designer, each at most `most` wide. The one in
+/// view scrolls into sight while `follow` says so. The map or layout whose close button was clicked, to confirm.
+fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, most: f32) -> Option<Deletion> {
     let names: Vec<String> = app.session.project.maps.iter().map(|m| m.name.clone()).collect();
     let active = if app.session.active_layout.is_some() || app.mb.shown() { usize::MAX } else { app.session.project.active_map };
     // A tab's close button asks to delete its map or layout.
     let mut close: Option<Deletion> = None;
     let mut map_tabs = Vec::with_capacity(names.len());
     for (i, n) in names.iter().enumerate() {
-        let tr = next_view_tab(ui, view_tab_w(ui, n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, n, most));
         let resp = ui.interact(tr, egui::Id::unique(("maptab", i)), crate::widgets::reorder_sense(ui, true));
         // Painted, so named for screen readers (and tests).
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
@@ -4951,13 +5085,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
             ui.painter().rect_filled(tr, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, t.hover);
         }
         icons::paint(ui.painter(), Rect::from_center_size(pos2(tr.min.x + 15.0, tr.center().y), vec2(15.0, 15.0)), "map", t.icon, t.accent);
-        ui.painter().text(
-            pos2(tr.min.x + 28.0, tr.center().y),
-            Align2::LEFT_CENTER,
-            n,
-            if is { semibold(12.0) } else { regular(12.0) },
-            if is { t.text } else { t.text_dim },
-        );
+        paint_tab_name(ui, tr, n, is, t);
         // Over the tab's fill, so painted after it.
         if tab_close(ui, t, tr, egui::Id::unique(("maptab_close", i)), is, !last, tip) {
             close = Some(Deletion::Map(n.clone()));
@@ -4978,7 +5106,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
     let layouts: Vec<String> = app.session.project.layouts.iter().map(|l| l.name.clone()).collect();
     let mut layout_tabs = Vec::with_capacity(layouts.len());
     for (i, n) in layouts.iter().enumerate() {
-        let tr = next_view_tab(ui, view_tab_w(ui, n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, n, most));
         let resp = ui.interact(tr, egui::Id::unique(("layouttab", i)), crate::widgets::reorder_sense(ui, true));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
         let dragging = drag_tab(ui, &resp, true, n);
@@ -5004,13 +5132,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
             t.icon,
             t.accent,
         );
-        ui.painter().text(
-            pos2(tr.min.x + 28.0, tr.center().y),
-            Align2::LEFT_CENTER,
-            n,
-            if is { semibold(12.0) } else { regular(12.0) },
-            if is { t.text } else { t.text_dim },
-        );
+        paint_tab_name(ui, tr, n, is, t);
         // Over the tab's fill, so painted after it.
         if tab_close(ui, t, tr, egui::Id::unique(("layouttab_close", i)), is, true, tl!("Delete Layout")) {
             close = Some(Deletion::Layout(n.clone()));
@@ -5025,9 +5147,9 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
         }
         resp.context_menu(|ui| crate::panes::layout_menu(app, ui, n));
     }
-    // ModelBuilder, after the layouts.
+    // Model Designer, after the layouts.
     if let Some(n) = model_tab_name(app) {
-        let tr = next_view_tab(ui, view_tab_w(ui, &n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, &n, most));
         let resp = ui.interact(tr, egui::Id::unique("modeltab"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &n));
         let is = app.mb.shown();
@@ -5051,18 +5173,12 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
             t.icon,
             t.accent,
         );
-        ui.painter().text(
-            pos2(tr.min.x + 28.0, tr.center().y),
-            Align2::LEFT_CENTER,
-            &n,
-            if is { semibold(12.0) } else { regular(12.0) },
-            if is { t.text } else { t.text_dim },
-        );
-        if tab_close(ui, t, tr, egui::Id::unique("modeltab_close"), is, true, tl!("Close ModelBuilder")) {
-            let _ = app.run("ui.modelBuilder", json!({"close": true}));
+        paint_tab_name(ui, tr, &n, is, t);
+        if tab_close(ui, t, tr, egui::Id::unique("modeltab_close"), is, true, tl!("Close Model Designer")) {
+            let _ = app.run("ui.modelDesigner", json!({"close": true}));
         }
         if resp.clicked() && !is {
-            let _ = app.run("ui.modelBuilder", Value::Null);
+            let _ = app.run("ui.modelDesigner", Value::Null);
         }
     }
     let layout = egui::DragAndDrop::payload::<DraggedTab>(ui.ctx()).is_some_and(|d| d.layout);
@@ -6349,6 +6465,312 @@ mod tests {
         h.state().session.map().layer_by_name("Points").unwrap().selection.clone()
     }
 
+    #[test]
+    fn annotation_points_draw_select_reclassify_and_round_trip() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        h.state_mut().run("ui.pane.annotation", Value::Null).unwrap();
+        h.state_mut().run("ui.annotationLayer", json!({"layer":"Points"})).unwrap();
+        h.state_mut().run("ui.annotationCreateClassField", Value::Null).unwrap();
+        h.state_mut().run("ui.annotationClass", json!({"value":"shrub"})).unwrap();
+        h.state_mut().run("ui.annotationClass", json!({"value":"tree"})).unwrap();
+        h.state_mut().run("map.zoomToExtent", json!({"extent":[-1,-1,5,5]})).unwrap();
+        for _ in 0..6 {
+            h.step();
+        }
+        assert!(h.query_by_label("Rotated Box").is_none());
+        h.get_by_label("Point").click();
+        h.step();
+        assert_eq!(h.state().session.tool, Tool::CreatePoint);
+        let depth = h.state().session.undo_depth();
+        selection_click(&mut h, [1., 1.]);
+        selection_click(&mut h, [3., 3.]);
+        assert_eq!(h.state().session.undo_depth(), depth + 2);
+        h.state_mut().run("tool.set", json!({"tool":"select"})).unwrap();
+        selection_click(&mut h, [1., 1.]);
+        assert_eq!(selection_rows(&h), [4]);
+        let geojson = |app: &RustGisApp| rustgis_engine::data::io::to_geojson(&app.session.map().layer_by_name("Points").unwrap().dataset);
+        let before = geojson(h.state());
+        let at = selection_screen(&h, [1., 1.]);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        h.run();
+        assert!(h.query_by_label("Convert to Shape…").is_none());
+        h.get_by_label("Change class").click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "shrub").click();
+        h.run();
+        assert_eq!(crate::annotation_classes::drawing_attributes(h.state()).unwrap(), json!({"class":"tree"}));
+        let after = geojson(h.state());
+        assert_eq!(after["features"][4]["geometry"], before["features"][4]["geometry"]);
+        assert_eq!(after["features"][4]["properties"]["class"], "shrub");
+        assert_eq!(after["features"][5]["properties"]["class"], "tree");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!(geojson(h.state()), before);
+        h.state_mut().run("edit.redo", Value::Null).unwrap();
+        assert_eq!(geojson(h.state()), after);
+        let (loaded, _) = rustgis_engine::data::io::read_geojson(&after.to_string(), "Reopened").unwrap();
+        assert_eq!(rustgis_engine::data::io::to_geojson(&loaded)["features"], after["features"]);
+        h.state_mut().run("layer.template", json!({"template":"polygons","name":"Areas"})).unwrap();
+        h.state_mut().run("tool.set", json!({"tool":"createPolygon"})).unwrap();
+        h.state_mut().run("ui.annotationLayer", json!({"layer":"Points"})).unwrap();
+        assert_eq!(h.state().session.tool, Tool::Select);
+    }
+
+    #[test]
+    fn annotation_polygon_freezes_class_and_cancels_on_target_change() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        for name in ["First", "Second"] {
+            app.run("layer.template", json!({"template":"polygons","name":name})).unwrap();
+        }
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        app.run("ui.annotationLayer", json!({"layer":"First"})).unwrap();
+        app.run("ui.annotationCreateClassField", Value::Null).unwrap();
+        app.run("ui.annotationClass", json!({"value":"forest"})).unwrap();
+        app.run("tool.set", json!({"tool":"createPolygon"})).unwrap();
+        let triangle = |app: &mut RustGisApp| {
+            for (x, y) in [(0., 0.), (2., 0.), (1., 2.)] {
+                add_vertex(app, Tool::CreatePolygon, Coord::new(x, y));
+            }
+        };
+        triangle(&mut app);
+        app.run("ui.annotationClass", json!({"value":"lake"})).unwrap();
+        let depth = app.session.undo_depth();
+        finish_sketch(&mut app);
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        let features = |app: &RustGisApp, name: &str| {
+            rustgis_engine::data::io::to_geojson(&app.session.map().layer_by_name(name).unwrap().dataset)["features"].clone()
+        };
+        let saved = features(&app, "First");
+        assert_eq!(saved[0]["properties"]["class"], "forest");
+        assert_eq!(saved[0]["geometry"]["type"], "Polygon");
+        triangle(&mut app);
+        app.map.cancel_sketch();
+        finish_sketch(&mut app);
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        triangle(&mut app);
+        app.run("ui.annotationLayer", json!({"layer":"Second"})).unwrap();
+        assert!(app.map.sketch.is_empty());
+        app.run("ui.annotationLayer", json!({"layer":"First"})).unwrap();
+        finish_sketch(&mut app);
+        assert_eq!(features(&app, "First"), saved);
+        assert_eq!(features(&app, "Second"), json!([]));
+
+        app.run("ui.annotationClass", json!({"value":"forest"})).unwrap();
+        triangle(&mut app);
+        app.run("edit.deleteField", json!({"field":"class"})).unwrap();
+        let depth = app.session.undo_depth();
+        finish_sketch(&mut app);
+        assert_eq!(app.session.undo_depth(), depth);
+        assert_eq!(features(&app, "First").as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn annotation_reports_edit_sketch_handoff_and_editing_disabled() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("layer.template", json!({"template":"polygons","name":"Areas"})).unwrap();
+        app.run("tool.set", json!({"tool":"createPolygon"})).unwrap();
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 0.));
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        app.run("ui.annotationCreateClassField", Value::Null).unwrap();
+        app.run("ui.annotationClass", json!({"value":"lake"})).unwrap();
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(1., 0.));
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 1.));
+        let mark = app.session.notice_mark();
+        finish_sketch(&mut app);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("started in Edit")));
+        let data = &app.session.map().layer_by_name("Areas").unwrap().dataset;
+        assert_eq!(data.features.len(), 1);
+        assert!(data.value(0, data.field_index("class").unwrap()).is_null());
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 0.));
+        let mark = app.session.notice_mark();
+        app.run("edit.enable", json!({"on":false})).unwrap();
+        assert!(app.map.sketch.is_empty());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
+    }
+
+    #[test]
+    fn annotation_navigation_pans_and_zooms_without_changing_viewing_angle() {
+        let mut h = selection_harness();
+        h.state_mut().run("layer.template", json!({"template":"polygons","name":"Annotations"})).unwrap();
+        h.state_mut().run("edit.enable", json!({"on":true})).unwrap();
+        h.state_mut().run("map.setBearing", json!({"bearing":17})).unwrap();
+        h.state_mut().run("map.setPitch", json!({"pitch":12})).unwrap();
+        h.state_mut().run("ui.pane.annotation", Value::Null).unwrap();
+        assert_eq!(h.state().session.map().camera.pitch, 0.0);
+        assert_eq!(h.state().session.map().camera.bearing, 17.0);
+        let layers = serde_json::to_value(&h.state().session.map().layers).unwrap();
+        let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, button, modifiers| {
+            for _ in 0..6 {
+                h.step();
+            }
+            let start = h.state().map.view_rect.unwrap().0.center();
+            h.event(egui::Event::ModifiersChanged(modifiers));
+            h.event(egui::Event::PointerMoved(start));
+            h.event(egui::Event::PointerButton { pos: start, button, pressed: true, modifiers });
+            h.step();
+            h.event(egui::Event::PointerMoved(start + vec2(40., -20.)));
+            h.step();
+            h.event(egui::Event::PointerButton { pos: start + vec2(40., -20.), button, pressed: false, modifiers });
+            h.step();
+        };
+        // Every annotation mode uses the same right-drag pan. A retained shape tool
+        // keeps this navigation even if the user closes the pane to inspect symbology.
+        for tool in ["select", "circle", "rotatedBox"] {
+            h.state_mut().run("tool.set", json!({"tool":tool})).unwrap();
+            let center = h.state().session.map().camera.center;
+            drag(&mut h, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+            assert_ne!(h.state().session.map().camera.center, center);
+            assert_eq!(h.state().session.map().camera.pitch, 0.0);
+            assert_eq!(h.state().session.map().camera.bearing, 17.0);
+        }
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        let center = h.state().session.map().camera.center;
+        drag(&mut h, egui::PointerButton::Primary, egui::Modifiers::CTRL);
+        assert_ne!(h.state().session.map().camera.center, center);
+        assert_eq!(h.state().session.map().camera.pitch, 0.0);
+        assert_eq!(h.state().session.map().camera.bearing, 17.0);
+        let center = h.state().session.map().camera.center;
+        let shift = egui::Modifiers::SHIFT;
+        h.event(egui::Event::ModifiersChanged(shift));
+        h.event(egui::Event::Key { key: egui::Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: shift });
+        h.step();
+        h.event(egui::Event::Key { key: egui::Key::ArrowUp, physical_key: None, pressed: false, repeat: false, modifiers: shift });
+        h.step();
+        assert_ne!(h.state().session.map().camera.center, center);
+        assert_eq!(h.state().session.map().camera.pitch, 0.0);
+        let resolution = h.state().session.map().camera.res;
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.event(egui::Event::Zoom(1.25));
+        h.step();
+        assert_ne!(h.state().session.map().camera.res, resolution, "zoom remains available");
+        assert_eq!(serde_json::to_value(&h.state().session.map().layers).unwrap(), layers, "navigation never edits features");
+        h.state_mut().run("ui.pane.annotation", Value::Null).unwrap();
+        h.state_mut().run("tool.set", json!({"tool":"circle"})).unwrap();
+        drag(&mut h, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        assert_eq!(h.state().session.map().camera.pitch, 0.0);
+        assert_eq!(h.state().session.map().camera.bearing, 17.0);
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        drag(&mut h, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        assert_ne!(h.state().session.map().camera.bearing, 17.0, "normal navigation returns outside annotation");
+        assert_ne!(h.state().session.map().camera.pitch, 0.0);
+    }
+
+    #[test]
+    fn annotation_space_click_leaves_text_graphics_unselected() {
+        let mut h = selection_harness();
+        let app = h.state_mut();
+        let text = app.run("graphics.add", json!({"shape":"text","points":[[2.,2.]],"text":"Label"})).unwrap();
+        let layer = text["layer"].as_u64().unwrap() as u32;
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        app.run("tool.set", json!({"tool":"select"})).unwrap();
+        h.run_steps(3);
+        let at = selection_screen(&h, [2., 2.]);
+        h.key_down(egui::Key::Space);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert!(h.state().session.map().layer(layer).unwrap().selection.is_empty());
+        h.key_up(egui::Key::Space);
+        h.run_steps(32);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(h.state().session.map().layer(layer).unwrap().selection, [0]);
+    }
+
+    #[test]
+    fn annotation_selection_opens_shape_handles_instead_of_identify() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        let app = h.state_mut();
+        app.run("layer.template", json!({"template":"polygons","name":"Annotations"})).unwrap();
+        app.run("edit.enable", json!({"on":true})).unwrap();
+        app.run("edit.addBox", json!({"box":{"center":[111319.,-111325.],"width":50000.,"height":50000.,"angle":20.}})).unwrap();
+        app.run("edit.addCircle", json!({"circle":{"center":[333958.,-111325.],"radius":25000.,"tolerance":100.}})).unwrap();
+        app.run("edit.addFeature", json!({"geometry":{"type":"Polygon","coordinates":[[[0,3],[1,3],[1,4],[0,4],[0,3]]]}})).unwrap();
+        app.run("tool.set", json!({"tool":"explore"})).unwrap();
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        assert_eq!(app.session.tool, Tool::Select, "Annotate starts with selection, not identify");
+        let layer = app.session.active_layer.unwrap();
+        let before = serde_json::to_value(&app.session.project).unwrap();
+        for _ in 0..6 {
+            h.step();
+        }
+        selection_click(&mut h, [1., 1.]);
+        assert_eq!(h.state().session.tool, Tool::RotatedBox);
+        assert_eq!(h.state().session.map().layer(layer).unwrap().selection, vec![0]);
+        assert!(h.state().map.popup.is_none());
+        selection_click(&mut h, [3., 1.]);
+        assert_eq!(h.state().session.tool, Tool::Circle, "clicking another known shape changes its editor");
+        assert_eq!(h.state().session.map().layer(layer).unwrap().selection, vec![1]);
+        assert!(h.state().map.popup.is_none());
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        selection_click(&mut h, [0.5, 3.5]);
+        h.step();
+        assert!(h.state().map.popup.is_none(), "Explore within Annotate also selects without a popup");
+        assert_eq!(h.state().session.map().layer(layer).unwrap().selection, vec![2]);
+        assert!(h.query_by_label("This is an ordinary polygon. To edit it as an exact shape, right-click it and choose Convert to Shape…; otherwise use Edit Vertices.").is_some());
+        assert!(h.state().session.box_spec(layer, 2).is_none());
+        assert!(h.state().session.circle_spec(layer, 2).is_none(), "plain polygons are never automatically converted");
+        let mut after = serde_json::to_value(&h.state().session.project).unwrap();
+        // Selection itself is saved, but no feature or construction is changed by a click.
+        after["maps"][0]["layers"][0]["selection"] = before["maps"][0]["layers"][0]["selection"].clone();
+        assert_eq!(after, before);
+        let notices = h.state().session.notice_mark();
+        selection_click(&mut h, [2.5, 0.5]);
+        selection_click(&mut h, [4., 4.]);
+        assert!(h.state().session.map().layer(layer).unwrap().selection.is_empty(), "other layers are not annotation targets");
+        assert!(selection_rows(&h).is_empty());
+        assert!(h.state().session.notices_since(notices).iter().all(|n| !n.error), "empty clicks never complain about an empty selection");
+        h.state_mut().run("edit.enable", json!({"on":false})).unwrap();
+        h.state_mut().run("tool.set", json!({"tool":"select"})).unwrap();
+        selection_click(&mut h, [1., 1.]);
+        assert_eq!(h.state().session.tool, Tool::Select, "selecting with editing disabled never activates an editor");
+        assert_eq!(h.state().session.map().layer(layer).unwrap().selection, vec![0]);
+        assert!(h.state().map.popup.is_none());
+        let start = h.state().map.view_rect.unwrap().0.center();
+        let end = start + vec2(40., -20.);
+        let camera = h.state().session.map().camera.center;
+        h.event(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let blank = selection_screen(&h, [2.5, 0.5]);
+        selection_pointer(&mut h, blank, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, blank, Some(false), egui::Modifiers::NONE);
+        assert_eq!(h.state().session.map().layer(layer).unwrap().selection, vec![0], "Space-click does not change selection");
+        selection_pointer(&mut h, start, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, end, None, egui::Modifiers::NONE);
+        selection_pointer(&mut h, end, Some(false), egui::Modifiers::NONE);
+        h.event(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert_ne!(h.state().session.map().camera.center, camera);
+        assert_eq!(h.state().session.tool, Tool::Select);
+        assert!(h.state().map.popup.is_none());
+        h.state_mut().run("ui.pane.annotation", Value::Null).unwrap();
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        for _ in 0..6 {
+            h.step();
+        }
+        selection_click(&mut h, [1., 1.]);
+        assert!(h.state().map.popup.is_some(), "normal Explore still identifies outside Annotate");
+    }
+
     /// The Move Label tool: a label dragged and let go is kept where it was put, as one undo
     /// step; Esc while dragging, or another tool, drops it where it was; Shift-click puts a moved
     /// label back and leaves one never moved (no undo step).
@@ -6660,6 +7082,77 @@ mod tests {
         assert_eq!(errors.len(), 1, "a command refusal must produce one error notice");
         assert!(errors[0].text.contains("select.byRadius"), "the notice names the refused command");
         assert!(selection_rows(&h).is_empty());
+    }
+
+    /// A double-click with a typed radius selects once: the second click of the pair is the
+    /// double-click, which the tool takes without selecting again.
+    #[test]
+    fn typed_radius_double_click_selects_once() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "1000".into();
+        h.run();
+        let depth = h.state().session.undo_depth();
+        selection_click(&mut h, [0.5, 0.5]);
+        selection_click(&mut h, [0.5, 0.5]);
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one selection step for the pair");
+    }
+
+    /// A click whose radius was refused keeps no mode: a quick same-mode click after the radius is
+    /// fixed still selects.
+    #[test]
+    fn typed_radius_refused_click_keeps_no_mode() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "99999 km".into();
+        h.run();
+        let at = selection_screen(&h, [0.5, 0.5]);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert!(selection_rows(&h).is_empty(), "over 5,000 km is refused");
+        h.state_mut().map.radius_text = "1000".into();
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(selection_rows(&h), vec![0]);
+    }
+
+    /// Another tool in between ends a radius click's mode: a quick same-mode radius click after
+    /// switching back still selects.
+    #[test]
+    fn typed_radius_mode_ends_with_another_tool() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "1000".into();
+        h.run();
+        let at = selection_screen(&h, [0.5, 0.5]);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(selection_rows(&h), vec![0]);
+        h.state_mut().run("select.clear", json!({})).unwrap();
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        h.step();
+        assert!(h.state().map.radius_click.is_none(), "another tool ends it");
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(selection_rows(&h), vec![0], "the quick click after switching back selects");
+    }
+
+    /// A quick second click with another mode (Ctrl to remove) is its own selection, though egui
+    /// reads the pair as a double-click.
+    #[test]
+    fn typed_radius_quick_click_with_another_mode_selects_again() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "1000".into();
+        h.run();
+        let at = selection_screen(&h, [0.5, 0.5]);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(selection_rows(&h), vec![0]);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::COMMAND);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::COMMAND);
+        assert!(selection_rows(&h).is_empty(), "the Ctrl click removed it: {:?}", selection_rows(&h));
     }
 
     /// A circle near a local projection's boundary has valid extrema but an invalid arc.

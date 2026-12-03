@@ -9,7 +9,7 @@ use rustgis_engine::analysis::{ParamKind, tools};
 use rustgis_engine::cmd::layer::hidden_fill_opacity;
 use rustgis_engine::data::GeometryType;
 use rustgis_engine::map::fills::FillLayer;
-use rustgis_engine::map::raster::{Flats, Normalizer, RasterLegend, RasterStyle, Rock, relief_ambient};
+use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegend, RasterStyle, Rock, relief_ambient};
 use rustgis_engine::map::symbology::{
     ClassRef, ClassStyle, Dash, LegendEntry, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_EXPRESSION_CLASSES, MAX_LABEL,
     MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MIN_MARKER_INTERVAL, OPEN_ABOVE,
@@ -2082,11 +2082,17 @@ fn linked_note(l: &Layer, other: Option<(String, String, Option<bool>)>) -> Opti
     Some(match other {
         Some((note, detail, tint)) if !note.is_empty() => {
             let inner = note.trim().trim_start_matches('(').trim_end_matches(')');
-            (crate::i18n::fmt("(linked, {note})", &[("note", inner)]), format!("{linked}\n{detail}"), tint)
+            (crate::i18n::fmt("(linked, {note})", &[("note", inner)]), join_lines(&linked, &detail), tint)
         }
-        Some((_, detail, tint)) => (tl!("(linked)").to_string(), format!("{linked}\n{detail}"), tint),
+        Some((_, detail, tint)) => (tl!("(linked)").to_string(), join_lines(&linked, &detail), tint),
         None => (tl!("(linked)").to_string(), linked, None),
     })
+}
+
+/// `first` with `second` on the line below it, or `first` alone when `second` is empty (no
+/// trailing line break in a hover text).
+fn join_lines(first: &str, second: &str) -> String {
+    if second.is_empty() { first.to_owned() } else { format!("{first}\n{second}") }
 }
 
 /// A layer's row and, expanded, its legend; returns the rectangle of both. With `reorder` off
@@ -3535,7 +3541,7 @@ pub(crate) fn poll_geolibre_install(app: &mut RustGisApp, ctx: &egui::Context) {
                     save("geolibre_runner", &path);
                 }
                 app.gp.install_error = None;
-                let count = rustgis_engine::cmd::gp::geolibre_status()["tools"].as_u64().unwrap_or(0);
+                let count = geolibre_status()["tools"].as_u64().unwrap_or(0);
                 let key = if count == 1 { "GeoLibre tool installed: {count} tool" } else { "GeoLibre tools installed: {count} tools" };
                 app.session.notify(crate::i18n::fmt(key, &[("count", &count.to_string())]), false);
             }
@@ -3573,7 +3579,7 @@ fn geolibre_install_progress(ui: &mut Ui, install: &std::sync::Mutex<Install>) {
 fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Read directly, not through Session::run: a command each frame would bump the session's
     // revision and make the views redraw. The status itself is cached in the runner module.
-    let status = rustgis_engine::cmd::gp::geolibre_status();
+    let status = geolibre_status();
     if status["supported"] != true {
         // A phone's build leaves the suite out (its runner is a program, which a phone's apps
         // can't start): said where the card would be, so the tools aren't simply missing (#1902).
@@ -3690,6 +3696,11 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// and, while another runner is in use, under the tools' heading. Once: on the card
 /// (`shown_below`), not when the Locate… error drawn below it already says it.
 fn geolibre_passed_over(app: &RustGisApp, ui: &mut Ui, t: &Tokens, shown_below: bool) {
+    // None under the layout tests, as `geolibre_status` says: what a machine has installed differs.
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return;
+    }
     let Some(note) = rustgis_engine::cmd::gp::geolibre_passed_over() else { return };
     if shown_below && app.gp.install_error.as_deref() == Some(note.as_str()) {
         return;
@@ -3702,7 +3713,7 @@ fn geolibre_passed_over(app: &RustGisApp, ui: &mut Ui, t: &Tokens, shown_below: 
 /// put in place (not one of the user's own, found with Locate… or on the `PATH`); in the
 /// browser, the loaded tools, which then stop loading at startup.
 fn geolibre_uninstall(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
-    let status = rustgis_engine::cmd::gp::geolibre_status();
+    let status = geolibre_status();
     let web = status["web"] == true;
     if !web && status["installed"] != true {
         return;
@@ -3957,7 +3968,9 @@ pub(crate) fn field_suggestions<'a>(
             value.clear();
             value.push_str(field);
             response.mark_changed();
-        } else if !value.split([',', ';']).any(|part| part.trim() == field) {
+        } else if !value.split([',', ';']).any(|part| part.trim().eq_ignore_ascii_case(field)) {
+            // Tools find a field regardless of ASCII case (`Dataset::field_index`), so `Name` after
+            // `name` is the same field.
             let separator = if value.contains(';') { ';' } else { ',' };
             if !value.trim_end().ends_with([',', ';']) {
                 value.push(separator);
@@ -4035,7 +4048,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // The GeoLibre suite: a thousand tools, so its toolboxes stay closed until opened (or,
         // without the runner, a card says where to get it). Above the built-in tools when
         // browsing, so it isn't lost below them; after them when searching.
-        let external = rustgis_engine::cmd::gp::geolibre_tools();
+        let external = geolibre_tools();
         let geolibre_section = |app: &mut RustGisApp, ui: &mut Ui| {
             if external.is_empty() {
                 if q.is_empty() {
@@ -4059,7 +4072,9 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(e) = &app.gp.language_error {
                     ui.label(egui::RichText::new(e).size(11.0).color(t.red));
-                } else if let Some(e) = rustgis_engine::cmd::gp::geolibre_language_error(crate::i18n::current().code()) {
+                } else if let Some(e) =
+                    rustgis_engine::cmd::gp::geolibre_language_error(crate::i18n::current().code()).filter(|_| !crate::i18n::pseudo_on())
+                {
                     let e = crate::i18n::fmt("The kept tool translations can't be read: {error}", &[("error", &e)]);
                     ui.label(egui::RichText::new(e).size(11.0).color(t.red));
                 }
@@ -4773,7 +4788,11 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 _ => "proportional",
             };
             let sel = if app.ui.symbology_pending.is_some() { *code == "unique" } else { cur_kind == *label };
-            let (r, resp) = ui.allocate_exact_size(vec2(68.0, 56.0), Sense::click());
+            // The caption is the label's first word; the button grows to it where a language's
+            // first word runs long, and the row wraps.
+            let short = tl!(label).split(' ').next().unwrap_or(label);
+            let width = (crate::widgets::text_w(ui, short, regular(11.0)) + 12.0).max(68.0);
+            let (r, resp) = ui.allocate_exact_size(vec2(width, 56.0), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, tl!(*label)));
             ui.painter().rect_filled(
                 r,
@@ -4799,7 +4818,6 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 t.icon,
                 t.accent,
             );
-            let short = tl!(label).split(' ').next().unwrap_or(label);
             ui.painter().text(pos2(r.center().x, r.max.y - 11.0), Align2::CENTER_CENTER, short, regular(11.0), t.text);
             if resp.on_hover_text(tl!(*label)).clicked() && !sel {
                 if *code == "unique" && !all.is_empty() {
@@ -5332,9 +5350,15 @@ pub(crate) fn reference_scale_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) 
 /// (#1803) show it.
 pub(crate) fn transparency_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
     let mut tr = l.transparency;
-    ui.horizontal(|ui| {
+    // The slider goes under its label where the pane is too narrow for both.
+    ui.horizontal_wrapped(|ui| {
         let input_label = ui.label(tl!("Transparency"));
-        ui.spacing_mut().slider_width = 150.0;
+        // Its value box beside it.
+        const VALUE: f32 = 70.0;
+        if ui.available_size_before_wrap().x < 100.0 + VALUE {
+            ui.end_row();
+        }
+        ui.spacing_mut().slider_width = (ui.available_size_before_wrap().x - VALUE).clamp(60.0, 150.0);
         let r =
             ui.add(egui::Slider::new(&mut tr, 0.0..=100.0).update_while_editing(false).suffix(" %").integer()).labelled_by(input_label.id);
         transparency_drag(app, ui, &r, l, tr);
@@ -5360,6 +5384,26 @@ fn transparency_drag(app: &mut RustGisApp, ui: &Ui, r: &egui::Response, l: &Laye
             let _ = app.run("layer.transparency", json!({"value": x}));
         },
     );
+}
+
+/// The GeoLibre runner's status, as `gp::geolibre_status` gives it. The layout tests see none
+/// installed on every machine, as most people first do.
+fn geolibre_status() -> Value {
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return json!({"supported": true, "web": false, "available": false, "installed": false, "tools": 0});
+    }
+    rustgis_engine::cmd::gp::geolibre_status()
+}
+
+/// The GeoLibre runner's tools, as `gp::geolibre_tools` gives them: none under the layout tests,
+/// as [`geolibre_status`] says.
+pub(crate) fn geolibre_tools() -> &'static [rustgis_engine::analysis::ToolSpec] {
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return &[];
+    }
+    rustgis_engine::cmd::gp::geolibre_tools()
 }
 
 /// The classification methods in alphabetical order of their names in the interface language.
@@ -5803,7 +5847,8 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 // The label typed, or the values joined while none is.
                 let typed: Option<String> = ui.data(|d| d.get_temp(label_key));
                 // Sent whole: the command cuts a long one and says so.
-                let mut label = typed.unwrap_or_else(|| ticked.join(", "));
+                let joined = ticked.join(", ");
+                let mut label = typed.unwrap_or_else(|| joined.clone());
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(tl!("Group as")).size(11.5).color(t.text));
                     // The button at the right, the label in the room left of it.
@@ -5819,8 +5864,13 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                                 Err(e) => app.session.notify(e, true),
                             }
                         }
-                        let edit = egui::TextEdit::singleline(&mut label).char_limit(MAX_LABEL).desired_width(ui.available_width());
-                        if ui.add(edit).on_hover_text(tl!("Legend label of the group")).changed() {
+                        // Emptied, the command labels the group with the values joined: shown as
+                        // the hint, so the box and the legend agree.
+                        let edit = egui::TextEdit::singleline(&mut label)
+                            .char_limit(MAX_LABEL)
+                            .hint_text(joined.as_str())
+                            .desired_width(ui.available_width());
+                        if ui.add(edit).on_hover_text(tl!("Legend label of the group (blank: the values joined)")).changed() {
                             ui.data_mut(|d| d.insert_temp(label_key, label));
                         }
                     });
@@ -7726,8 +7776,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             aerial,
             terrain_type,
             flats,
-            // Its pane field comes with #3145's last part.
-            generalize: _,
+            generalize,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -7762,17 +7811,18 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     ("Terrain type", tt, -1.0..=1.0, 0.01, 9),
                     ("Flat-area detail", flats.map_or(0.0, |f| f.amount), 0.0..=1.0, 0.01, 10),
                 ];
-                // Its neighbourhood, once it is on.
+                // Its neighbourhood, once it is on, right below it.
                 if let Some(f) = flats {
                     rows.push(("Flat-area size", f64::from(f.size), 1.0..=f64::from(Flats::MAX_SIZE), 1.0, 11));
                 }
+                rows.push(("Generalise", *generalize, 0.0..=GENERALIZE_MAX, 1.0, 12));
                 for (label, v, range, speed, which) in rows {
                     let input_label = ui.label(tl!(label));
                     let mut x = v;
                     // Kept across a drag until it is let go (#607).
                     let drag = Dragged::lend(ui, egui::Id::unique(("relief_drag", l.id, which)), &mut x);
                     let r = ui
-                        .add(egui::DragValue::new(&mut x).update_while_editing(false).range(range).speed(speed).max_decimals(3))
+                        .add(egui::DragValue::new(&mut x).update_while_editing(false).range(range.clone()).speed(speed).max_decimals(3))
                         .labelled_by(input_label.id);
                     let r = match which {
                         3 => r.on_hover_text(tl!("How dark the shadows the terrain casts are, from 0 (none) to 1, for the sun set above")),
@@ -7796,9 +7846,16 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             "Levees, terraces and shallow channels on ground flatter than 4°, lit by their height above the ground around them, from 0 (none) to 1"
                         )),
                         11 => r.on_hover_text(tl!("How many cells around each cell its height is compared with, from 1 to 32")),
+                        12 => r.on_hover_text(tl!(
+                            "Lights the relief from its heights smoothed over this many metres, so gullies fade and valleys and ranges stay; the colours keep each cell's height. 0 (none) to 10 000"
+                        )),
                         _ => r,
                     };
-                    if drag.settled(ui, &r, &mut x) && x != v {
+                    let settled = drag.settled(ui, &r, &mut x);
+                    // egui adds an arrow key's step after it clamps to the range: kept in it here,
+                    // so a step past an end sends the end, not a value the command refuses.
+                    let x = x.clamp(*range.start(), *range.end());
+                    if settled && x != v {
                         let (a, b, c, d) = match which {
                             0 => (x, alt, zf, sh),
                             1 => (az, x, zf, sh),
@@ -7816,6 +7873,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             9 => p["terrain"] = json!(x),
                             10 => p["flats"] = if x > 0.0 { json!({"amount": x}) } else { json!(false) },
                             11 => p["flats"] = json!({"size": x.round()}),
+                            12 => p["generalize"] = json!(x),
                             _ => {}
                         }
                         let _ = app.run("raster.symbology", p);
@@ -8783,6 +8841,38 @@ pub(crate) mod tests {
         h.event(egui::Event::Text(",typed_column".into()));
         h.run_steps(3);
         assert_eq!(h.state(), "new_column,population,typed_column");
+    }
+
+    /// The Flat-area hovers say "flatter than 4°" and "from 1 to 32" in words, as `tl!` looks
+    /// the text up by them: a change to `Flats::SLOPE` or `Flats::MAX_SIZE` changes those two
+    /// hover texts and `docs/user-guide/data.md` with it.
+    #[test]
+    fn the_flat_area_hovers_name_the_flats_constants() {
+        assert_eq!(Flats::SLOPE, 4.0);
+        assert_eq!(Flats::MAX_SIZE, 32);
+    }
+
+    #[test]
+    fn a_linked_note_with_no_other_detail_has_no_trailing_line() {
+        assert_eq!(join_lines("Linked", ""), "Linked");
+        assert_eq!(join_lines("Linked", "Read only"), "Linked\nRead only");
+    }
+
+    #[test]
+    fn field_suggestions_skip_a_name_already_typed_in_another_case() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 150.0)).build_ui_state(
+            |ui, value: &mut String| {
+                field_suggestions(ui, egui::Id::unique("fields"), value, "Fields", "", ["name", "population"].into_iter(), true);
+            },
+            String::from("Population"),
+        );
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        h.run_steps(3);
+        h.get_by_label("population").click();
+        h.run_steps(3);
+        assert_eq!(h.state(), "Population");
     }
 
     /// A run opened again from the History pane (#539) fills its tool's form as the form would
@@ -10709,6 +10799,84 @@ pub(crate) mod tests {
         h.run_steps(2);
         assert_eq!(h.state().dialogs.open, Some("renameLayer"));
         assert_eq!(h.state().dialogs.text, "Rivers");
+    }
+
+    /// A Shaded Relief's style pane sets its generalisation (#3145), in metres: a size smooths the
+    /// heights its light reads, 0 turns it off again, and the field goes no further than the
+    /// command takes. It comes after flat ground's detail and its size, which stay together.
+    #[test]
+    fn the_relief_pane_sets_its_generalisation() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        app.session.active_layer = Some(id);
+        app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                raster_symbology(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let generalize = |h: &egui_kittest::Harness<'_, RustGisApp>| match h.state().session.map().layer(id).and_then(|l| l.raster.as_ref())
+        {
+            Some(rl) => match rl.style.renderer {
+                RasterRenderer::ShadedRelief { generalize, .. } => generalize,
+                ref other => panic!("{other:?}"),
+            },
+            None => panic!("no raster"),
+        };
+        let set_field = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: tree,
+                target_node: node,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+            h.run_steps(3);
+        };
+        let set = |h: &mut egui_kittest::Harness<'_, RustGisApp>, value: f64| set_field(h, "Generalise", value);
+        assert_eq!(generalize(&h), 0.0);
+        set(&mut h, 120.0);
+        assert_eq!(generalize(&h), 120.0);
+        set(&mut h, 25_000.0);
+        assert_eq!(generalize(&h), rustgis_engine::map::raster::GENERALIZE_MAX, "no further than the command takes");
+        set(&mut h, 0.0);
+        assert_eq!(generalize(&h), 0.0);
+        // A step of the arrow keys stays in the range: egui clamps before it adds the step (and
+        // rounds to it), so 0.2 less a metre would ask for -1, which the command refuses.
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, action: Action| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Generalise").accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: tree, target_node: node, data: None }));
+            h.run_steps(3);
+        };
+        for (from, action, to) in [
+            (0.2, Action::Decrement, 0.0),
+            (rustgis_engine::map::raster::GENERALIZE_MAX - 0.4, Action::Increment, rustgis_engine::map::raster::GENERALIZE_MAX),
+        ] {
+            set(&mut h, from);
+            assert_eq!(generalize(&h), from);
+            step(&mut h, action);
+            assert_eq!(generalize(&h), to, "{action:?} from {from}");
+        }
+        set(&mut h, 0.0);
+        // Flat ground's detail turned on shows its size right below it, then Generalise.
+        set_field(&mut h, "Flat-area detail", 0.5);
+        let top = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| h.get_by_role_and_label(Role::SpinButton, label).rect().min.y;
+        let (detail, size, generalise) = (top(&h, "Flat-area detail"), top(&h, "Flat-area size"), top(&h, "Generalise"));
+        assert!(detail < size && size < generalise, "{detail} {size} {generalise}");
     }
 
     /// A Shaded Relief's style pane sets its flat-area detail (#3143): an amount turns it on, with

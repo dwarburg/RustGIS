@@ -1073,6 +1073,24 @@ fn merge_alike(entries: Vec<LegendEntry>) -> Vec<LegendEntry> {
 
 /// Most unique-value classes created automatically.
 pub const MAX_UNIQUE: usize = 64;
+
+/// Validate a new class key shared by the attribute and its automatic colour rule.
+pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() {
+        return Err("Choose a non-empty class name.");
+    }
+    if name.trim() != name {
+        return Err("Remove leading or trailing whitespace from the class name.");
+    }
+    if name.chars().take(257).count() > 256 {
+        return Err("Class names may contain at most 256 characters.");
+    }
+    if rustgis_data::Value::is_null_marker(name) {
+        return Err("<Null> is reserved for missing values. Choose another class name.");
+    }
+    Ok(())
+}
+
 /// The most classes by an expression: a QGIS rule-based style's rules (one class each), kept when
 /// its classes are made again from the expression.
 pub const MAX_EXPRESSION_CLASSES: usize = 200;
@@ -1200,6 +1218,21 @@ impl Renderer {
     pub fn classer_with(&self, ds: &Dataset, env: rustgis_data::query::Env) -> Classer {
         let Some(text) = self.expression() else { return Classer::default() };
         Classer { expr: rustgis_data::query::parse_fields(text, ds).ok(), env }
+    }
+
+    /// The widest stroke any feature of a layer of `g` it styles is drawn with (points): every
+    /// symbol it holds, the one for no class among them. A layer's stacked strokes
+    /// ([`Renderer::strokes_for`]) and expressions ([`crate::Layer::symbol_by`]) aren't counted.
+    pub fn widest_stroke(&self, g: GeometryType) -> f32 {
+        let widest = |symbols: &mut dyn Iterator<Item = &Symbol>| symbols.map(|s| s.stroke_width).fold(0f32, f32::max);
+        match self {
+            Renderer::Single(s) | Renderer::Proportional { base: s, .. } => s.stroke_width,
+            Renderer::Unique { classes, other, .. } => widest(&mut classes.iter().map(|c| &c.1).chain(std::iter::once(other))),
+            // A feature in no class takes the first symbol's stroke, or the default's without one
+            // (`symbol_in`).
+            Renderer::Graduated { symbols, .. } if symbols.is_empty() => Symbol::default_for(g, 0).stroke_width,
+            Renderer::Graduated { symbols, .. } => widest(&mut symbols.iter()),
+        }
     }
 
     /// The first symbol (the single symbol, or a representative).
@@ -2925,6 +2958,11 @@ pub struct Labeling {
     pub default: LabelClass,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<LabelClass>,
+    /// How much labels keep off this layer's points (#3526): a label whose class's weight isn't
+    /// above it isn't placed over one. 0 to 10; 0: the layer is no obstacle. The layer's, not a
+    /// class's, and in force with its labels off too.
+    #[serde(default, skip_serializing_if = "is_no_obstacle")]
+    pub obstacle_weight: u8,
 }
 
 /// A layer's labels as a file holds them, read into what the commands would leave (see `From`).
@@ -2935,6 +2973,8 @@ struct LabelingFile {
     default: LabelClass,
     #[serde(default)]
     classes: Vec<LabelClass>,
+    #[serde(default, deserialize_with = "de_obstacle_weight")]
+    obstacle_weight: u8,
 }
 
 impl From<LabelingFile> for Labeling {
@@ -2959,7 +2999,7 @@ impl From<LabelingFile> for Labeling {
                 classes.push(c);
             }
         }
-        Labeling { enabled: f.enabled, default: f.default, classes }
+        Labeling { enabled: f.enabled, default: f.default, classes, obstacle_weight: f.obstacle_weight }
     }
 }
 
@@ -2998,7 +3038,8 @@ pub struct LabelClass {
     pub placement: LabelPlacement,
     /// A label taken by another tries nearby positions before it is left out (#1011):
     /// round a point ([`LabelPlacement::alternatives`]), or along a non-repeated line. A polygon's
-    /// goes first where its shape fits best inside it (#3268).
+    /// goes first where its shape fits best inside it (#3268), and last,
+    /// if its text doesn't fit the polygon's box, round it (#3484).
     /// Off by default: placed
     /// elsewhere, a label may take the place another has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
@@ -3408,6 +3449,16 @@ pub fn label_weight(v: f64) -> u8 {
     if v.is_finite() { v.round().clamp(*LABEL_WEIGHT.start(), *LABEL_WEIGHT.end()) as u8 } else { DEFAULT_LABEL_WEIGHT }
 }
 
+/// An obstacle weight (#3526) from a file: held within [`LABEL_WEIGHT`] and rounded; one that
+/// isn't a number is 0, no obstacle.
+fn de_obstacle_weight<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok(lenient::<D, f64>(d)?.filter(|v| v.is_finite()).map_or(0, label_weight))
+}
+
+fn is_no_obstacle(w: &u8) -> bool {
+    *w == 0
+}
+
 fn de_label_weight<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     Ok(lenient::<D, f64>(d)?.map_or(DEFAULT_LABEL_WEIGHT, label_weight))
 }
@@ -3504,7 +3555,7 @@ fn de_halo_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, 
 }
 
 /// A label's halo colour; one that isn't a colour is none, the automatic one.
-fn de_halo_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Rgba>, D::Error> {
+pub(crate) fn de_halo_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Rgba>, D::Error> {
     lenient::<D, Rgba>(d)
 }
 
@@ -3516,7 +3567,7 @@ fn de_letter_spacing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::E
 
 /// A value of type `T`, or none for anything else, so a damaged setting doesn't make the project
 /// unreadable.
-fn lenient<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Read<T> {
@@ -4000,6 +4051,14 @@ impl Labeling {
     /// name-like one when Default's is gone too (a field deleted, a style from another layer, a
     /// service's fields changed). The class is kept, with its clause and text symbol.
     pub fn repoint_missing_fields(&mut self, ds: &Dataset) {
+        self.repoint_fields(ds, |_| false);
+    }
+
+    /// As [`Labeling::repoint_missing_fields`], and also every class on a field name `gone` says
+    /// was deleted, even when the name now finds another field (one named the same but for case)
+    /// or its text is an expression. Returns the names of the classes `gone` moved whose text came
+    /// from their field (an expression's text doesn't change).
+    pub fn repoint_fields(&mut self, ds: &Dataset, gone: impl Fn(&str) -> bool) -> Vec<String> {
         // Default's field, or (it is gone too, cleared by a refresh) the first name-like one, so
         // a class isn't left on no field.
         let fallback = match ds.field_index(&self.default.field) {
@@ -4007,16 +4066,27 @@ impl Labeling {
             None => LabelClass::default_for(ds).field,
         };
         // (A class whose text is an expression that still reads keeps its own, which it doesn't
-        // label from.)
+        // label from, unless it was deleted.)
         let by_text = |c: &LabelClass| c.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, ds).is_ok());
-        for c in self.classes.iter_mut().filter(|c| ds.field_index(&c.field).is_none() && !by_text(c)) {
-            c.field.clone_from(&fallback);
+        let mut moved = Vec::new();
+        for c in &mut self.classes {
+            // A class on a deleted field labels another field now, even if it's named alike; one
+            // whose text is an expression shows the same text, so it isn't counted.
+            if gone(&c.field) {
+                c.field.clone_from(&fallback);
+                if !by_text(c) {
+                    moved.push(c.name.clone());
+                }
+            } else if ds.field_index(&c.field).is_none() && !by_text(c) {
+                c.field.clone_from(&fallback);
+            }
         }
+        moved
     }
 
     /// Off, on the first text field that looks like a name, with only its Default class.
     pub fn default_for(ds: &Dataset) -> Labeling {
-        Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new() }
+        Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new(), obstacle_weight: 0 }
     }
 }
 
@@ -4024,6 +4094,45 @@ impl Labeling {
 mod tests {
     use super::*;
     use rustgis_data::{Field, Value};
+
+    /// The widest stroke a renderer draws is that of any of its symbols, the one for no class
+    /// among them.
+    #[test]
+    fn a_renderers_widest_stroke_is_any_of_its_symbols() {
+        let line = |w: f32| Symbol { stroke_width: w, ..Symbol::default_for(GeometryType::Polyline, 0) };
+        assert_eq!(Renderer::Single(line(2.5)).widest_stroke(GeometryType::Polyline), 2.5);
+        let unique = |other: f32| Renderer::Unique {
+            field: "kind".into(),
+            classes: vec![("a".into(), line(1.0)), ("b".into(), line(3.0))],
+            other: line(other),
+            ramp: Ramp::default(),
+            class_labels: BTreeMap::new(),
+            other_label: None,
+            class_strokes: BTreeMap::new(),
+            other_strokes: Vec::new(),
+            class_fills: BTreeMap::new(),
+            other_fills: Vec::new(),
+            expression: None,
+            keep_order: false,
+        };
+        assert_eq!(unique(0.5).widest_stroke(GeometryType::Polyline), 3.0);
+        assert_eq!(unique(6.0).widest_stroke(GeometryType::Polyline), 6.0, "the stroke of no class");
+        let graduated = |symbols: Vec<Symbol>| Renderer::Graduated {
+            field: "n".into(),
+            breaks: vec![1.0, 2.0],
+            symbols,
+            ramp: Ramp::default(),
+            method: ClassMethod::default(),
+            min: 0.0,
+            classes: 2,
+            class_labels: BTreeMap::new(),
+            class_strokes: BTreeMap::new(),
+            class_fills: BTreeMap::new(),
+        };
+        assert_eq!(graduated(vec![line(4.0), line(2.0)]).widest_stroke(GeometryType::Polyline), 4.0);
+        let default = Symbol::default_for(GeometryType::Polyline, 0).stroke_width;
+        assert_eq!(graduated(Vec::new()).widest_stroke(GeometryType::Polyline), default, "no symbols: the default's");
+    }
 
     /// Labels saved before label classes (#618) read as the Default class alone, and are written
     /// back the same, so older versions still read a project without classes.

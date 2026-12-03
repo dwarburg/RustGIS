@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::exports::{Output, Parts};
-use super::ps;
+use super::{InputSource, ps};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// The kinds of share: (kind, extension, label).
@@ -164,11 +164,14 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
         C::new("share.saveWebMap", "Save Web Map", "Publish › Manage", |s, p| update_item(s, p, "webMap", ps(p, "map"))).inputs(update_web_map_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_items).params(MANAGE),
-        C::new("share.replaceWebLayer", "Replace Web Layer", "Publish › Manage", |s, p| update_item(s, p, "webLayer", ps(p, "layer"))).inputs(update_layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("share.replaceWebLayer", "Replace Web Layer", "Publish › Manage", |s, p| {
+            let layer = super::given_layer_name(s.map(), p, "layer")?.map(str::to_string);
+            update_item(s, p, "webLayer", layer.as_deref())
+        }).inputs(update_layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .when(need_items)
-            .params(r#"{"item"?: id|name (default: the last web layer), "layer"?: the layer replacing it (default: the one it was made from)}"#),
+            .params(r#"{"item"?: id|name (default: the last web layer), "layer"?: name|id of the layer replacing it (default: the one it was made from)}"#),
         C::new("share.dataStore", "Data Stores", "Publish › Manage", data_store).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"name"?, "path"?: folder, "remove"?: name (no parameters: list them)}"#),
-        C::new("share.upload", "Upload File", "Publish › Manage", upload).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": file, "store"?: name (default: the first data store)}"#),
+        C::new("share.upload", "Upload File", "Publish › Manage", upload).inputs(upload_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": file, "store"?: name (default: the first data store)}"#),
         C::new("share.saveWebScene", "Save Web Scene", "Publish › Manage", |s, p| update_item(s, p, "webScene", ps(p, "map"))).inputs(update_web_scene_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_items).params(MANAGE),
         C::new("share.saveWebLinkChart", "Save Web Link Chart", "Publish › Manage", |s, p| update_item(s, p, "linkChart", ps(p, "relationship"))).inputs(update_links_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .when(need_items)
@@ -339,7 +342,7 @@ fn share_bytes_inner(s: &mut Session, kind: &str, p: &Value, out: Output<'_>) ->
         }
         "webTool" => {
             let i = shared_model(s, p)?;
-            let m = s.project.models.get_mut(i).ok_or("make a model first (ModelBuilder)")?;
+            let m = s.project.models.get_mut(i).ok_or("make a model first (Model Designer)")?;
             let name = m.name.clone();
             let (bytes, report) = crate::durable::output(m, None, |m| out.json_pretty(&crate::model::to_web_tool_file(&m.name, &m.steps)))?;
             crate::durable::notify(s, &report);
@@ -564,24 +567,41 @@ fn data_store(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"stores": s.project.data_stores}))
 }
 
-/// `share.upload`: copies a file into a data store, never over a file there. Refused where files
-/// are downloaded.
-fn upload(s: &mut Session, p: &Value) -> CmdResult {
-    if s.downloads_files() {
+/// Resolves the same destination for approval and the upload itself.
+fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<(PathBuf, String), String> {
+    if input.downloads_files() {
         return Err("the web app can't copy files into a folder; upload files to a data store in the desktop app".into());
     }
     let src = ps(p, "path").ok_or("path is required")?;
-    let file = Path::new(src).file_name().map(|n| n.to_string_lossy().into_owned()).ok_or("path must name a file")?;
+    let file = Path::new(src).file_name().ok_or("path must name a file")?;
     let store = match ps(p, "store") {
-        Some(n) => s.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no data store '{n}'"))?,
-        None => s.project.data_stores.first().ok_or("register a data store first (Publish › Manage › Data Stores)")?,
-    }
-    .clone();
-    usable(&store)?;
-    let dest = PathBuf::from(&store.path).join(&file);
+        Some(n) => {
+            input.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no data store '{n}'"))?
+        }
+        None => input.project.data_stores.first().ok_or("register a data store first (Publish › Manage › Data Stores)")?,
+    };
+    usable(store)?;
+    Ok((Path::new(&store.path).join(file.to_string_lossy().as_ref()), store.name.clone()))
+}
+
+fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let (dest, name) = upload_target(input, p)?;
+    let mut inputs = super::Inputs::layers(std::iter::empty());
+    inputs.review_places.push(dest.display().to_string());
+    inputs.state = json!({"path": dest, "store": name});
+    let src = ps(p, "path").ok_or("path is required")?;
+    inputs.file_places = Some(vec![src.into(), dest]);
+    Ok(inputs)
+}
+
+/// `share.upload`: copies a file into a data store, never over a file there.
+fn upload(s: &mut Session, p: &Value) -> CmdResult {
+    let (dest, store) = upload_target(&s.input_context(), p)?;
+    let src = ps(p, "path").ok_or("path is required")?;
+    let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
     // A file of that name in the store (another upload, or a share) is never overwritten.
     if dest.exists() {
-        return Err(format!("{} already has a file named {file}", store.name));
+        return Err(format!("{store} already has a file named {file}"));
     }
     // create_new is the real guard (the check above only gives a clearer message): the file is
     // created new, never through an existing file or link. A copy that fails part way is removed,
@@ -1869,7 +1889,7 @@ fn update_web_scene_inputs(input: &super::InputContext<'_>, p: &Value) -> Result
 }
 /// Binds a managed feature layer even when the request omits its source.
 fn update_layer_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    update_source_inputs(input, p, "webLayer", ps(p, "layer"))
+    update_source_inputs(input, p, "webLayer", super::given_layer_name(input.map(), p, "layer")?)
 }
 /// Binds the managed chart's stored relationship selection and saved path.
 fn update_links_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
@@ -1937,7 +1957,7 @@ fn shared_model(input: &impl super::InputSource, p: &Value) -> Result<usize, Str
     let s = &context;
     match ps(p, "model") {
         Some(n) => s.project.models.iter().position(|m| m.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no model '{n}'")),
-        None => s.project.models.len().checked_sub(1).ok_or_else(|| "make a model first (ModelBuilder)".into()),
+        None => s.project.models.len().checked_sub(1).ok_or_else(|| "make a model first (Model Designer)".into()),
     }
 }
 /// Binds effective included datasets and the actual target path without producing export bytes.

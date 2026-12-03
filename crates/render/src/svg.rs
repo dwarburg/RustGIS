@@ -102,7 +102,7 @@ fn elements(
     source_error: &mut Option<String>,
 ) -> Option<String> {
     let ppp = page_geometry(layout, dpi).2 / PT_PER_MM;
-    let env = crate::layout::series_env(layout, maps);
+    let env = crate::layout::drawing_series_env(layout, maps, source_error)?;
     let mut s = String::new();
     // The elements drawn as pictures (past the budget): their places, filled in at the end at
     // the resolution they share.
@@ -517,6 +517,8 @@ mod tests {
                 show_no_data: false,
                 exclude: vec![],
                 layer_order: Default::default(),
+                column_breaks: Default::default(),
+                one_row: false,
                 columns: 1,
                 labels: Default::default(),
                 color: None,
@@ -527,6 +529,10 @@ mod tests {
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
+                patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+                patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                font: Default::default(),
+                font_name: None,
             },
         );
         assert_eq!(picture_dpi(&layout, 600.0, |e| !written_as_svg(e)), 600.0);
@@ -566,6 +572,8 @@ mod tests {
                 show_no_data: false,
                 exclude: vec![],
                 layer_order: Default::default(),
+                column_breaks: Default::default(),
+                one_row: false,
                 columns: 1,
                 labels: Default::default(),
                 color: None,
@@ -576,6 +584,10 @@ mod tests {
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
+                patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+                patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                font: Default::default(),
+                font_name: None,
             },
         );
         let info = PageInfo::default();

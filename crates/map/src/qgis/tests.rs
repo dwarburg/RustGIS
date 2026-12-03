@@ -764,9 +764,10 @@ fn what_rustgis_has_no_place_for_is_noted() {
     );
     let mut report = Report::default();
     let p = read_project(&qgs, "", &mut report).unwrap();
+    // Its layout comes in (an empty A4 page: it has no pages of its own).
+    assert_eq!(p.layouts.len(), 1);
     let said = |layer: &str, part: &str| report.notes.iter().any(|n| n.layer == layer && n.text.contains(part));
     for part in [
-        "print layouts (1)",
         "annotations of QGIS's older kind (1",
         "bookmarks whose place doesn't read (1: Here)",
         "map themes (1)",
@@ -1151,7 +1152,7 @@ fn every_corpus_file_reads() {
         }
     }
     let projects = files("generated/qgs", &["qgs", "qgz"]);
-    assert_eq!(projects.len(), 38, "project corpus changed: {projects:?}");
+    assert_eq!(projects.len(), 42, "project corpus changed: {projects:?}");
     for path in &projects {
         let bytes = std::fs::read(path).unwrap();
         let text = if path.extension().is_some_and(|e| e == "qgz") {
@@ -1806,6 +1807,8 @@ fn raster_image_markers_read_a_file_address_as_the_file_it_names() {
     };
     let cases = [
         ("file:///data/my%20pin.png", "/data/my pin.png"),
+        // `localhost` is this computer (RFC 8089), not a network share.
+        ("file://localhost/data/my%20pin.png", "/data/my pin.png"),
         ("file:///C:/data/a.png", "C:/data/a.png"),
         // A drive's colon may be encoded.
         ("file:///C%3A/data/a.png", "C:/data/a.png"),
@@ -3844,7 +3847,8 @@ fn picture_annotations_reject_unsafe_paths() {
         (r"\/server/share/a.png", "/d", "network share"),
         ("C:relative.png", "/d", "drive's working folder"),
         ("https://example.com/a.png", "/d", "web address"),
-        ("file:///etc/passwd.png", "/d", "web address"),
+        ("file:///etc/passwd.png", "/d", "given as a file: address"),
+        ("FILE:///etc/passwd.png", "/d", "given as a file: address"),
         ("attachment:a.png", "/d", ".qgz project"),
         ("relative.png", "", "folder the import wasn't given"),
     ];
@@ -3975,4 +3979,12 @@ fn layers_past_the_limit_are_coded_only_when_one_holds_data() {
         r#"<maplayer type="vector"><id>m</id><layername>m</layername><provider>memory</provider><datasource>Point</datasource></maplayer>"#;
     assert_eq!(past(memory), Some(None), "a memory layer opens empty: plain");
     assert_eq!(past(vector), Some(Some(rustgis_data::loss::LossCode::DroppedFeature)));
+}
+
+/// Without a redactor (no engine session in this process), an expression that would be cut isn't
+/// quoted at all, while a short one is quoted whole, as its note is redacted when published.
+#[test]
+fn a_quoted_expression_fails_closed_without_a_redactor() {
+    assert_eq!(super::quoted_expression("  \"a\" = 1 "), "\"a\" = 1");
+    assert_eq!(super::quoted_expression(&"x".repeat(81)), "…");
 }

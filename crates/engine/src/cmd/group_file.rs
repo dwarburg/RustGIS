@@ -148,7 +148,8 @@ pub(crate) fn output_within(s: &mut Session, p: &Value, out: Output<'_>) -> Resu
     let mut budget = super::items::MAX_EMBED;
     let layers: Vec<Layer> = layers.into_iter().map(|l| super::items::embed_layer(l, &mut budget)).collect();
     let linked: Vec<&str> = layers.iter().filter(|l| l.linked_file().is_some()).map(|l| l.name.as_str()).collect();
-    let linked = super::items::linked_said("Save Layer File", "the layer file", &linked);
+    let edited: Vec<&str> = layers.iter().filter(|l| l.edits_saved_outside()).map(|l| l.name.as_str()).collect();
+    let linked = super::items::linked_said("Save Layer File", "the layer file", &linked, &edited);
     let name = groups.first().map(|g| g.name.clone()).unwrap_or_default();
     let bytes = super::items::durable_bytes_with(s, layers, |layers| crate::project::group_file_within(&groups, layers, out))?;
     Ok((name, bytes, linked))
@@ -159,6 +160,11 @@ fn read(text: &str) -> Result<GroupFile, String> {
     let file: GroupFile = serde_json::from_str(text).map_err(|e| format!("not a RustGIS layer file: {e}"))?;
     check(&file).map_err(|e| format!("the layer file is damaged: {e}"))?;
     Ok(file)
+}
+
+/// The layers of the group file in `text`, with nothing said of what reading them changed.
+pub(crate) fn layers_in(text: &str) -> Result<Vec<Layer>, String> {
+    read(text).map(|file| file.layers)
 }
 
 /// The name of the file's first outermost group, which notices name it by.

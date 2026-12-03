@@ -88,7 +88,7 @@ fn red_difference(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> f64 {
 }
 
 /// Added past the size held whole, the file is read in place: the layer holds the 512 overview,
-/// says so (and that geoprocessing tools read the file), and draws zoomed in as the file held whole
+/// says so (and that geoprocessing tools and the commands that make a raster read the file), and draws zoomed in as the file held whole
 /// does, its single-pixel checks and all; drawn from the overview it holds, the checks are gone.
 #[test]
 fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
@@ -114,6 +114,7 @@ fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
     assert!(
         notes.iter().any(|n| n.starts_with("checks: read in place: the map draws its 1024 × 1024 pixels")
             && n.contains("geoprocessing tools and the commands that make a raster read the file")
+            && n.contains("Polygons to Raster's template grid")
             && n.contains("read a 512 × 512 overview")),
         "{notes:?}"
     );
@@ -194,6 +195,25 @@ fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
     assert!(!raster(&s, "checks").tiled, "a sidecar keeps it whole");
+}
+
+/// A large tiled file whose header reports a loss (here a geographic system without an EPSG
+/// code, read as WGS 84) is held whole, not read in place, and says its loss; the clean case is
+/// `a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in`.
+#[test]
+fn a_large_tiled_file_with_a_lossy_header_is_held_whole_and_says_so() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    let d = dir("lossy");
+    let path = d.join("lossy.tif");
+    std::fs::write(&path, example_with(&Example { size: 1024, tile: 512, no_epsg: true, ..Example::default() })).unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(!raster(&s, "lossy").tiled, "a lossy header keeps it whole");
+    let said = said(&s, mark);
+    assert!(!said.iter().any(|n| n.contains("read in place")), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("read as longitude/latitude on WGS 84")), "{said:?}");
 }
 
 /// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
@@ -569,7 +589,8 @@ fn indices_over_a_file_too_large_to_read_whole_run_a_block_at_a_time() {
     let rl = raster(&s, "index");
     assert!(rl.tiled, "the result is read in place from its file");
     assert_eq!(rl.path.as_deref(), Some(file.display().to_string().as_str()));
-    // It holds the file's overview the reader picks, as when the project is opened again.
+    // It holds the overview the writer keeps (`in_blocks::OVERVIEW_SAMPLES`, lowered in tests; in a
+    // release build the reader picks the same one, both being `2 << 20`).
     assert_eq!(rl.data.as_ref().map(|r| (r.width, r.overview)), Some((500, Some((1000, 1000)))));
     same(&rustgis_data::raster::read_path(&file).unwrap(), "written");
     let notes = said(&s, mark);
