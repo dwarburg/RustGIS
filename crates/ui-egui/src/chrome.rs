@@ -1226,9 +1226,12 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             crate::circleedit::cancel(app);
             continue;
         }
+        // A Delete bound with its own target (a standalone table's "table" and "rows") deletes
+        // that wherever it is pressed: the contextual deletes below are the plain key's.
+        let targeted_delete = id == "edit.delete" && ["table", "rows"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
         // In the layer list, Delete removes the layers picked there, never the features selected
         // on the map, a layout's element or a vertex (#2945).
-        if id == "edit.delete" && pane == Pane::Layers {
+        if id == "edit.delete" && !targeted_delete && pane == Pane::Layers {
             remove_picked_layers(app);
             continue;
         }
@@ -1254,6 +1257,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         if pane == Pane::Table
             && id == "edit.delete"
+            && !targeted_delete
             && let Some((table, rows)) = crate::table::shown_table_selection(app)
         {
             let params = json!({"table": table, "rows": rows});
@@ -1278,6 +1282,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         // With Edit Vertices, Delete removes the chosen vertex rather than the feature.
         if id == "edit.delete"
+            && !targeted_delete
             && app.session.active_layout.is_none()
             && app.session.tool == rustgis_engine::Tool::EditVertices
             && crate::vertexedit::delete_chosen(app)
@@ -1286,6 +1291,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         // In a layout, Delete removes the selected element (and never the map's hidden features).
         if id == "edit.delete"
+            && !targeted_delete
             && let Some(li) = app.session.active_layout
         {
             // A locked element (or a frame with a locked surround) stays, and says why (#536).
@@ -1317,8 +1323,10 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         }
         // A command that can't run now says why, as its greyed ribbon button does (#456).
         // Running out of undo or redo needs no word.
+        // A targeted Delete is judged with the rows it names, not by the map's selection.
+        let why = if targeted_delete { app.session.why_blocked(id, &p) } else { why_disabled(app, id) };
         if !matches!(id, "edit.undo" | "edit.redo")
-            && let Some(why) = why_disabled(app, id)
+            && let Some(why) = why
         {
             let label = app.session.registry.get(id).map_or(id, |s| s.label);
             cannot_run(app, tl_raw!(label), tl_raw!(why));

@@ -530,82 +530,6 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             );
             {
                 let ui = &mut header_ui;
-                let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                icons::paint(ui.painter(), r, "table", t.icon, t.accent);
-                ui.label(egui::RichText::new(&title).font(semibold(13.0)));
-                ui.label(
-                    egui::RichText::new(crate::i18n::fmt(
-                        "{n} of {total} selected",
-                        &[("n", &selected_n.to_string()), ("total", &total_n.to_string())],
-                    ))
-                    .size(11.5)
-                    .color(t.text_dim),
-                );
-                if hidden_n > 0
-                    && ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(crate::i18n::fmt("Hidden columns: {n}", &[("n", &hidden_n.to_string())]))
-                                .size(11.5)
-                                .color(t.accent),
-                        ))
-                        .on_hover_text(tl!("Show All Columns"))
-                        .clicked()
-                {
-                    show_all = true;
-                }
-                ui.add_space(10.0);
-                if is_layer {
-                    small(
-                        ui,
-                        app,
-                        "select_attr",
-                        "Select By Attributes",
-                        "Select rows with a SQL expression.",
-                        "ui.dialog",
-                        json!({"name": "selectByAttributes"}),
-                        false,
-                    );
-                    small(ui, app, "zoom_sel", "", "Zoom to selection", "select.zoomTo", Value::Null, false);
-                    small(ui, app, "select", "", "Switch selection", "select.switch", Value::Null, false);
-                    small(ui, app, "clear_sel", "", "Clear selection", "select.clear", Value::Null, false);
-                    small(ui, app, "delete", "", "Delete selected rows", "edit.delete", Value::Null, false);
-                    small(ui, app, "field", "", "Add field", "ui.dialog", json!({"name": "addField"}), false);
-                    small(ui, app, "calculate", "", "Calculate field", "ui.dialog", json!({"name": "calculateField"}), false);
-                    // The table's layer, even when another layer is active in Layers.
-                    small(
-                        ui,
-                        app,
-                        "calc_geom",
-                        "",
-                        "Calculate Geometry",
-                        "ui.dialog",
-                        json!({"name": "calculateGeometry", "layer": layer_id}),
-                        false,
-                    );
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut app.table.selected_only, egui::RichText::new(tl!("Selected only")).size(11.5));
-                } else if let ViewKey::Table(id) = key {
-                    // A standalone table: rows and fields, judged as the commands judge them.
-                    let add_row = json!({"table": id});
-                    let why = app.session.why_blocked("edit.addFeature", &add_row);
-                    small_for(ui, app, "new", "", "Add row", "edit.addFeature", add_row, why);
-                    // Its selection is the table view's own: cleared here, deleted by number.
-                    let rows: Vec<usize> =
-                        app.session.project.table(id).map(|tb| table_rows(&app.table.table_selection, tb).to_vec()).unwrap_or_default();
-                    let none = rows.is_empty().then_some("nothing is selected");
-                    if small_local(ui, app, "clear_sel", "Clear selection", none.is_none(), none) {
-                        app.table.table_selection.remove(&id);
-                    }
-                    let delete = json!({"table": id, "rows": rows});
-                    let why = none.or_else(|| app.session.why_blocked("edit.delete", &delete));
-                    small_for(ui, app, "delete", "", "Delete selected rows", "edit.delete", delete, why);
-                    small(ui, app, "field", "", "Add field", "ui.dialog", json!({"name": "addField", "table": id}), false);
-                    small(ui, app, "calculate", "", "Calculate field", "ui.dialog", json!({"name": "calculateField", "table": id}), false);
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut app.table.selected_only, egui::RichText::new(tl!("Selected only")).size(11.5));
-                    ui.add_space(6.0);
-                }
-                ui.add(egui::TextEdit::singleline(&mut app.table.filter).hint_text(tl!("Filter rows…")).desired_width(160.0));
                 // Close stays at the end in sight; the rest scrolls sideways where the view is
                 // narrower than the toolbar.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -675,6 +599,20 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                 let add_row = json!({"table": id});
                                 let why = app.session.why_blocked("edit.addFeature", &add_row);
                                 small_for(ui, app, "new", "", "Add row", "edit.addFeature", add_row, why);
+                                // Its selection is the table view's own: cleared here, deleted by number.
+                                let rows: Vec<usize> = app
+                                    .session
+                                    .project
+                                    .table(id)
+                                    .map(|tb| table_rows(&app.table.table_selection, tb).to_vec())
+                                    .unwrap_or_default();
+                                let none = rows.is_empty().then_some("nothing is selected");
+                                if small_local(ui, app, "clear_sel", "Clear selection", none.is_none(), none) {
+                                    app.table.table_selection.remove(&id);
+                                }
+                                let delete = json!({"table": id, "rows": rows});
+                                let why = none.or_else(|| app.session.why_blocked("edit.delete", &delete));
+                                small_for(ui, app, "delete", "", "Delete selected rows", "edit.delete", delete, why);
                                 small(ui, app, "field", "", "Add field", "ui.dialog", json!({"name": "addField", "table": id}), false);
                                 small(
                                     ui,
@@ -686,6 +624,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                     json!({"name": "calculateField", "table": id}),
                                     false,
                                 );
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut app.table.selected_only, egui::RichText::new(tl!("Selected only")).size(11.5));
                                 ui.add_space(6.0);
                             }
                             ui.add(egui::TextEdit::singleline(&mut app.table.filter).hint_text(tl!("Filter rows…")).desired_width(160.0));
@@ -1764,6 +1704,18 @@ mod tests {
         key(&mut h, egui::Key::Delete);
         assert_eq!((names(&h).len(), places(&h)), (4, 4));
         assert!(h.state().session.notices.iter().any(|n| n.text == "Delete: nothing is selected"), "said why");
+
+        // A key bound to delete given rows deletes those, not the rows selected in the view.
+        let f9 = crate::keymap::Chord::parse("F9").unwrap();
+        h.state_mut().ui.keymap.assign(f9, "edit.delete", json!({"table": table, "rows": [3]}));
+        h.get_by_label("Echo").click();
+        h.run_steps(3);
+        assert_eq!(selected(&h), [0]);
+        key(&mut h, egui::Key::F9);
+        assert_eq!(names(&h), ["Echo", "Foxtrot", "Golf"], "row 3 went, not the selected Echo");
+        assert_eq!(places(&h), 4);
+        undo(&mut h);
+        h.state_mut().ui.keymap.remove(f9);
 
         // Ctrl+A selects every row, and the row menu deletes them all. (The table's last rows sit
         // under the status bar in this window: the clicks are on its first.)
