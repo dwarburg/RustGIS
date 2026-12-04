@@ -1040,6 +1040,11 @@ fn a_standalone_tables_rows_are_deleted_by_number() {
     assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), layers, "the map's selection is left alone");
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+    s.run("edit.delete", &json!({"table": "sites", "rows": [0]})).unwrap();
+    let queued = crate::cmd::reads::read_ahead(&mut s, "edit.delete", &json!({"table": "sites", "rows": [0]})).unwrap();
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(queued.refresh_table_input(&mut s).err().unwrap().contains("the table changed"));
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
     // One row is said in the singular.
     let mark = s.notice_mark();
     s.run("edit.delete", &json!({"table": "sites", "rows": [1]})).unwrap();

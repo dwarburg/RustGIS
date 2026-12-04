@@ -1282,7 +1282,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && let Some((table, rows)) = crate::table::shown_table_selection(app)
         {
             // As runs of rows: a Select All is one value, not one a row.
-            let params = json!({"table": table, "rows": crate::table::rows_param(&rows)});
+            let params = json!({"table": table, "rows": crate::table::rows_param(rows)});
             let why = if rows.is_empty() {
                 Some("nothing is selected")
             } else {

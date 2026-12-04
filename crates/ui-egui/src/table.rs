@@ -77,12 +77,12 @@ impl TableSelection {
 
 /// The standalone table the attribute table shows (none while it shows a layer), with its
 /// selected rows: what Delete deletes there.
-pub(crate) fn shown_table_selection(app: &RustGisApp) -> Option<(u32, Vec<usize>)> {
+pub(crate) fn shown_table_selection(app: &RustGisApp) -> Option<(u32, &[usize])> {
     if app.session.table_layer.is_some() {
         return None;
     }
     let table = app.session.project.table(app.session.table_standalone?)?;
-    Some((table.id, table_rows(&app.table.table_selection, table).to_vec()))
+    Some((table.id, table_rows(&app.table.table_selection, table)))
 }
 
 /// Why standalone table `id`'s rows can't be deleted by number now: an edit of it is still to
@@ -1901,7 +1901,7 @@ mod tests {
             let t = &h.state().session.project.table(table).unwrap().dataset;
             (0..t.features.len()).map(|r| t.value(r, 0).to_string()).collect()
         };
-        let selected = |h: &Window| crate::table::shown_table_selection(h.state()).map(|(_, rows)| rows).unwrap_or_default();
+        let selected = |h: &Window| crate::table::shown_table_selection(h.state()).map(|(_, rows)| rows.to_vec()).unwrap_or_default();
         let places = |h: &Window| h.state().session.map().layer(id).unwrap().dataset.features.len();
         let undo = |h: &mut Window| {
             h.state_mut().run("edit.undo", json!({})).unwrap();
