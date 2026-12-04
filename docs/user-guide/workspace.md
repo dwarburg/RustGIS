@@ -480,12 +480,26 @@ keeps them), a turn (drawn upright), a text format that doesn't read (10 pt blac
 (drawn as banded rows), background, cell styles, column widths, alignment, wrapping and text styles
 of its own are noted. One on a page without a map, of the atlas's feature or a relation's children,
 of a layer that didn't come in, with no column of a field, or past the 100,000 columns an import's
-tables keep is left out, noted. Labels' and pictures' backgrounds and frames, a map's frame, hidden
-items and locked ones carry over. What a layout can't hold is noted: HTML and other items, the
-atlas, SVG pictures, scale bars' subdivisions and other styles, groups (their items kept on their
-own), turned maps, shapes, pictures and tables (drawn upright), stretched or clipped pictures, a
-polygon's fill, a map's background colour, label styling RustGIS's text lacks (underlines, buffers,
-shadows), blending, and settings set by expressions.
+tables keep is left out, noted. A layout's atlas becomes a [map series](layouts.md#map-series) on each page
+with a map following it, stepping that page's first such map through the coverage layer as it
+came in, a page a feature, at the atlas map's margin, its pages named by the field the page name
+expression names (one by another expression, or a field the layer hasn't, named by their numbers);
+`@atlas_pagename`, `@atlas_featurenumber` and `@atlas_totalfeatures` print its page there, and
+`@layout_page` the layout's own page. Its filter and sort (a page for each feature, in the layer's
+order), a hidden coverage layer (shown), a file name pattern or a PDF for each feature (one PDF
+of all), a fixed or predefined scale or an atlas of points (zoomed to an area around each
+feature), a margin a map series doesn't take, a first feature too small for a frame's largest scale
+(shown at 2:1) or without geometry the map can place (the map at its extent in QGIS), an atlas over
+several pages (a map series on each, stepping on its own), a map following it with its view turned
+other than upside down (each feature fitted as if upright), clipping to the feature, further maps
+following it on a page (kept at their extent) and its page printed on a page without its map (kept
+as written) are noted. One of a layer that isn't the project's or didn't come in as a feature layer,
+that has no features or is read in place, or with no map following it, is left out, noted. Labels'
+and pictures' backgrounds and frames, a map's frame, hidden items and locked ones carry over. What a
+layout can't hold is noted: HTML and other items, SVG pictures, scale bars' subdivisions and other
+styles, groups (their items kept on their own), turned maps, shapes, pictures and tables (drawn
+upright), stretched or clipped pictures, a polygon's fill, a map's background colour, label styling
+RustGIS's text lacks (underlines, buffers, shadows), blending, and settings set by expressions.
 
 QGIS filter expressions (a layer's filter, label and renderer rules) carry over: those that are
 SQL (fields compared with values, `LIKE`, `IN`, `IS NULL`, joined by `AND`, `OR` and `NOT`) as
@@ -531,6 +545,25 @@ raster as it was. On a raster still loading (a remote file), the bands can't be 
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
 In the desktop app the style file and its raster image and SVG markers' files are read in the
 background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
+
+A file added with a QGIS style of its base name beside it (`landuse.qml` beside `landuse.tif`,
+`roads.qml` beside `roads.shp`) takes that style, as QGIS applies it when it opens the file: Add
+Data reads it as Import QGIS Style does, with the same notes, names each layer the file gave, and
+says that the style was applied (or why it wasn't, leaving the layer as it was added). One Undo
+removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied.
+Since the style and the pictures it names can be anywhere, the Assistant asks before adding a
+local file that can take one at every access level, unless it passes `"qgisStyle": false`. A
+ZIP or KMZ, a folder (a File Geodatabase) and the layers of a QGIS or GeoLibre project take no
+style beside them: a project's layers keep the project's own style. Saved in a RustGIS project,
+a layer keeps the style it has there when the project is opened again.
+
+In the browser a picked file has no folder to look in, so pick or drop the `.qml` together with
+the file (`roads.qml` with `roads.shp`, `roads.shx` and `roads.dbf`): it is applied to that file's
+layers in the same way, a ZIP's included, and isn't opened as a file of its own. Only pictures
+embedded in such a style are read; one it names by its file is noted. A file that opens a dialog
+first (a DXF drawing, a text opened with Add Delimited Text) or doesn't open doesn't take it,
+and that is said: once its layer is added, apply the style with Import QGIS Style. The same style can be given
+to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`.
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the
 inch, so the same view is a larger scale in QGIS; scales from QGIS (reference scales, visibility

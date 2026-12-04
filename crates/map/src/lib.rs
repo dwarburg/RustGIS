@@ -324,6 +324,11 @@ pub struct Layer {
     /// after saving and reopening the project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anonymous: bool,
+    /// Who the data is from, for the map's credit line and a publication's sources: `None` takes
+    /// what the file says (a GeoTIFF's Copyright tag), `Some("")` shows none, and other text
+    /// replaces it. At most [`MAX_CREDIT`] characters (`layer.credit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
     /// Process-local identity, preserved by snapshots but never stored in a project.
     #[serde(skip, default = "next_layer_instance")]
     instance_id: u64,
@@ -460,6 +465,7 @@ impl Layer {
             synced: _,
             connection: _,
             anonymous: _,
+            credit: _,
             instance_id: _,
             replacement_rev: _,
             projected: _,
@@ -739,6 +745,7 @@ impl Layer {
             synced: None,
             connection: String::new(),
             anonymous: false,
+            credit: None,
             projected: Default::default(),
             projected_own: false,
             display: None,
@@ -770,6 +777,21 @@ impl Layer {
         l.labels.enabled = false;
         l.raster = Some(raster);
         l
+    }
+
+    /// The credit the map shows for this layer: its own (`credit`), or else [`Self::file_credit`];
+    /// `None` when there is none or it is set to show none.
+    pub fn credit_shown(&self) -> Option<&str> {
+        match &self.credit {
+            Some(c) => Some(c.trim()).filter(|c| !c.is_empty()),
+            None => self.file_credit(),
+        }
+    }
+
+    /// The credit the layer's file gives: a raster's Copyright tag.
+    pub fn file_credit(&self) -> Option<&str> {
+        let data = self.raster.as_ref().and_then(|r| r.data.as_ref())?;
+        data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
     }
 
     /// A graphics layer.
@@ -1414,14 +1436,20 @@ impl Layer {
         kind != GeometryType::None && (self.geometry_type() == kind || self.geometry_kinds.contains(&self.dataset.features, kind))
     }
 
-    /// Whether the layer's points or lines can be obstacles for labels (#3526, #3613): it has
-    /// some, draws them (not a graphics, cluster or heat map layer), so an obstacle weight above 0
-    /// means something.
+    /// Whether the layer is drawn as clusters or a heat map in place of its points: only a point
+    /// layer is, whatever else carries the setting.
+    pub fn bins_points(&self) -> bool {
+        self.aggregation.is_some() && self.geometry_type() == GeometryType::Point
+    }
+
+    /// Whether the layer's points, lines or polygons can be obstacles for labels (#3526, #3613,
+    /// #3675): it has some and draws them (not a graphics layer, nor a point layer drawn as
+    /// clusters or a heat map, [`Self::bins_points`]), so an obstacle weight above 0 means something.
     /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
     pub fn takes_obstacle_weight(&self) -> bool {
         !self.graphics
-            && self.aggregation.is_none()
-            && (self.has_geometry(GeometryType::Point) || self.has_geometry(GeometryType::Polyline))
+            && !self.bins_points()
+            && [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon].into_iter().any(|k| self.has_geometry(k))
     }
 
     /// Copies of every geometry in a map projection's coordinates (`key` names the projection),
@@ -2035,17 +2063,31 @@ impl Layer {
     /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
     /// its points are aggregated into bins, which are drawn instead of them. Proportional Symbols'
-    /// own rows carry the layer's marks at each size.
+    /// own rows carry the layer's marks at each size. A line layer's rows show its widths (none
+    /// under a Width expression): after its classes, or in place of its single symbol's row.
     pub fn with_size_legend(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
+        let widths = symbol_by::SizeBy::sets_widths(self);
         // Not under a Size expression either: where it gives a value it wins, so the rows would
         // show sizes the map doesn't draw.
         let sized = self.size_by.as_ref().filter(|s| {
             symbol_by::SizeBy::applies_to(self)
-                && self.aggregation.is_none()
+                // Only points are binned: lines keep their widths under an aggregation setting.
+                && !(self.aggregation.is_some() && self.geometry_type() == GeometryType::Point)
                 && self.dataset.field_index(&s.field).is_some()
-                && self.symbol_by.size.is_none()
+                // Only one that draws: an expression that doesn't parse is ignored on the map.
+                && if widths { !self.symbol_by.draws_stroke_width(&self.dataset) } else { !self.symbol_by.draws_size(&self.dataset) }
         });
-        if let Some(s) = sized {
+        if let Some(s) = sized
+            && widths
+        {
+            let like = entries.first().map_or_else(|| self.renderer.base_symbol(), |e| e.symbol);
+            let strokes = entries.first().map(|e| e.strokes.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| self.line_strokes.clone());
+            let single = matches!(self.renderer, Renderer::Single(_));
+            if single {
+                entries.clear();
+            }
+            entries.extend(s.width_legend(like, &strokes, !single));
+        } else if let Some(s) = sized {
             let like = entries.first().map_or_else(|| self.renderer.base_symbol(), |e| e.symbol);
             let strokes = entries.first().map(|e| e.strokes.as_slice()).filter(|s| !s.is_empty()).unwrap_or(&self.line_strokes);
             entries.extend(s.legend(like, strokes));
@@ -2243,6 +2285,9 @@ pub struct ServiceChild {
     pub collection: String,
     pub source_url: String,
 }
+
+/// The most characters a layer's credit holds, as a tile layer's (`TileLayer::repair`).
+pub const MAX_CREDIT: usize = 500;
 
 /// Most layer groups a map keeps (files are hostile).
 pub const MAX_GROUPS: usize = 2000;
@@ -4240,6 +4285,7 @@ impl Layer {
             synced: _,
             connection: _,
             anonymous: _,
+            credit: _,
             instance_id: _,
             projected: _,
             projected_own: _,
