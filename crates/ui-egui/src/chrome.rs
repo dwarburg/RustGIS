@@ -1303,8 +1303,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && !targeted_delete
             && let Some((table, rows)) = crate::table::shown_table_selection(app)
         {
-            // As runs of rows: a Select All is one value, not one a row.
-            let params = json!({"table": table, "rows": crate::table::rows_param(rows)});
+            let params = json!({"table": table});
             let why = if rows.is_empty() {
                 Some("nothing is selected")
             } else {
@@ -1313,7 +1312,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             match why {
                 Some(why) => cannot_run(app, tl_raw!("Delete"), tl_raw!(why)),
                 None => {
-                    let _ = app.run_by_user("edit.delete", params);
+                    crate::table::delete_picked_rows(app, table);
                 }
             }
             continue;

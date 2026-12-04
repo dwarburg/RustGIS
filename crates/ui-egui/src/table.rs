@@ -106,7 +106,8 @@ pub(crate) fn rows_moving(app: &RustGisApp, id: u32) -> Option<&'static str> {
 /// `edit.delete`'s `"rows"` for a table's selected rows (sorted, once each): a row alone as its
 /// number, consecutive rows as one `[first, last]` run, so that every row of a large table goes
 /// as one value rather than one a row.
-pub(crate) fn rows_param(rows: &[usize]) -> Value {
+fn rows_param(rows: &[usize]) -> Option<Value> {
+    let limit = rustgis_engine::cmd::edit::table_delete_run_limit();
     let mut out = Vec::new();
     let mut rest = rows.iter().copied().peekable();
     while let Some(first) = rest.next() {
@@ -114,9 +115,23 @@ pub(crate) fn rows_param(rows: &[usize]) -> Value {
         while rest.peek().is_some_and(|&next| Some(next) == last.checked_add(1)) {
             last = rest.next().unwrap_or(last);
         }
+        if out.len() == limit {
+            return None;
+        }
         out.push(if first == last { json!(first) } else { json!([first, last]) });
     }
-    Value::Array(out)
+    Some(Value::Array(out))
+}
+
+/// Deletes the current selection with bounded parameter storage.
+pub(crate) fn delete_picked_rows(app: &mut RustGisApp, id: u32) {
+    let Some(table) = app.session.project.table(id) else { return };
+    match rows_param(table_rows(&app.table.table_selection, table)) {
+        Some(rows) => {
+            let _ = app.run_by_user("edit.delete", json!({"table": id, "rows": rows}));
+        }
+        None => app.session.warn(tl!("Too many separate row ranges. Delete in smaller groups.")),
+    }
 }
 
 /// Why a Delete bound with its own `"table"` and `"rows"` (`p`) can't run now: as the toolbar's
@@ -692,14 +707,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                 let delete = json!({"table": id});
                                 let why = none.or_else(|| rows_moving(app, id)).or_else(|| app.session.why_blocked("edit.delete", &delete));
                                 if small_for_clicked(ui, app, "delete", "", "Delete selected rows", "edit.delete", &delete, why) {
-                                    // As runs of rows: a Select All is one value, not one a row.
-                                    let rows = app
-                                        .session
-                                        .project
-                                        .table(id)
-                                        .map(|tb| rows_param(table_rows(&app.table.table_selection, tb)))
-                                        .unwrap_or_else(|| json!([]));
-                                    let _ = app.run_by_user("edit.delete", json!({"table": id, "rows": rows}));
+                                    delete_picked_rows(app, id);
                                 }
                                 small(ui, app, "field", "", "Add field", "ui.dialog", json!({"name": "addField", "table": id}), false);
                                 small(
@@ -1873,12 +1881,15 @@ mod tests {
     /// a row alone as its number, so every row of a large table is one value.
     #[test]
     fn selected_rows_are_sent_as_runs() {
-        assert_eq!(rows_param(&[]), json!([]));
-        assert_eq!(rows_param(&[4]), json!([4]));
-        assert_eq!(rows_param(&[0, 1, 2, 5, 7, 8]), json!([[0, 2], 5, [7, 8]]));
+        assert_eq!(rows_param(&[]), Some(json!([])));
+        assert_eq!(rows_param(&[4]), Some(json!([4])));
+        assert_eq!(rows_param(&[0, 1, 2, 5, 7, 8]), Some(json!([[0, 2], 5, [7, 8]])));
         let all: Vec<usize> = (0..1_000_000).collect();
-        assert_eq!(rows_param(&all), json!([[0, 999_999]]));
-        assert_eq!(rows_param(&[usize::MAX - 1, usize::MAX]), json!([[usize::MAX - 1, usize::MAX]]));
+        assert_eq!(rows_param(&all), Some(json!([[0, 999_999]])));
+        let limit = rustgis_engine::cmd::edit::table_delete_run_limit();
+        let scattered: Vec<_> = (0..=limit).map(|row| row * 2).collect();
+        assert!(rows_param(&scattered).is_none());
+        assert_eq!(rows_param(&[usize::MAX - 1, usize::MAX]), Some(json!([[usize::MAX - 1, usize::MAX]])));
     }
 
     /// A standalone table's rows are selected as a layer's are (a click picks one, Ctrl-click adds

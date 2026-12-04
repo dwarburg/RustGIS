@@ -969,6 +969,12 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
     Ok(json!({"deleted": n}))
 }
 
+/// Bounds temporary storage for disjoint row ranges and their queued parameter copies.
+pub fn table_delete_run_limit() -> usize {
+    // Allow for several JSON parameter copies and two worker range lists.
+    rustgis_data::memory::planned(8 << 20, 16 << 20, 1) / 512
+}
+
 /// `edit.delete` with `"table"`: deletes the `"rows"` of a standalone table, while editing is on.
 /// A table's selection is the attribute table's own, so the rows to delete come with the call.
 /// A row is a number, or a run of rows `[first, last]` (both deleted), so that a large selection
@@ -985,6 +991,9 @@ fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
         Some(Json::Array(rows)) => rows,
         Some(other) => return Err(format!("rows is a list of row numbers and [first, last] runs, such as [0, 3, [5, 9]], not {other}")),
     };
+    if rows.len() > table_delete_run_limit() {
+        return Err("too many separate row ranges: delete in smaller groups; nothing was deleted".into());
+    }
     let ds = data_mut(s, t)?;
     let len = ds.features.len();
     let row_at = |v: &Json| -> Result<usize, String> {

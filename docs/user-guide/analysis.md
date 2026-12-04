@@ -190,7 +190,8 @@ layout is open. While an earlier edit of the table is still being made, its rows
 deleted, and a value typed in one of its cells isn't written, until that edit has finished: the
 row numbers would name other records once it has. Scripts and the command line delete rows by
 number with `edit.delete`, giving `"table"` and `"rows"`: row numbers from 0, and `[first, last]`
-for a run of rows, both ends included (`[0, 3, [5, 9]]` deletes rows 0, 3 and 5 to 9). As with
+for a run of rows, both ends included (`[0, 3, [5, 9]]` deletes rows 0, 3 and 5 to 9). If the
+selection contains too many separate ranges, delete it in smaller groups. As with
 the other table writes above, the AI Assistant and MCP clients can't delete a table's rows on the
 desktop.
 
