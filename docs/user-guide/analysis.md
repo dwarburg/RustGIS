@@ -167,9 +167,8 @@ by case cannot be changed there.
 The `edit.*` commands take the table as `"table"` (its name or id) instead of `"layer"`:
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
 `edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
-`"rows"`, which deletes them. As for a layer, a
-notice says when a field can't hold a value whole (a fraction in a whole-number field), and when
-an attribute names no field. A new row's attributes match exact field names first, then a unique
+`"rows"`, which deletes them. As for a layer, a notice says when a field can't hold a value whole
+(a fraction in a whole-number field), and when an attribute names no field. A new row's attributes match exact field names first, then a unique
 match ignoring case; an ambiguous name is refused. When two keys reach the same field, a notice
 names the key left out.
 
@@ -184,10 +183,13 @@ editing is on, **Delete selected rows** in the toolbar, **Delete** in a row's me
 key deletes them, and Undo brings them back. A table's selection belongs to its view: it isn't
 saved with the project, selecting isn't an Undo step, and it is forgotten whenever the table's
 rows change (a row added or deleted, a value edited, an Undo, by the view, a script or the
-command line), so it never points at another row. With a table shown, Delete deletes its rows and
-never the features selected on the map. Scripts and the command line delete rows by number with
-`edit.delete`, giving `"table"` and `"rows"` (numbered from 0, the first row being 0). As with the
-other table writes above, the AI Assistant can't delete a table's rows on the desktop.
+command line), so it never points at another row. While the table is the pane in use (you last
+clicked in it), the Delete key deletes its selected rows and never the features selected on the
+map; click the map first to delete those. While an earlier edit of the table is still being made,
+its rows can't be deleted until that edit has finished. Scripts and the command line delete rows
+by number with `edit.delete`, giving `"table"` and `"rows"` (numbered from 0, the first row being
+0). As with the other table writes above, the AI Assistant can't delete a table's rows on the
+desktop.
 
 ```text
 edit.setValue={"table":"sites","row":0,"field":"street","value":"Rue Cler"}

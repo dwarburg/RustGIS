@@ -123,16 +123,18 @@ fn table_row(app: &mut RustGisApp, ui: &mut Ui, view: ViewKey, table: u32, row: 
         let feature = t.dataset.features.row(row)?;
         let col = opened_cell(app, view, Some(feature.id()))?;
         let text = col.map_or_else(|| feature.id().to_string(), |c| cell_text(feature.value(c)));
-        let selected = super::table_rows(&app.table.table_selection, t);
-        let acted = if selected.contains(&row) { selected.to_vec() } else { vec![row] };
-        Some((text, selected.contains(&row), acted))
+        // Counted, not copied: the menu is drawn each frame it is open, and a selection can be
+        // every row of a large table. The rows are copied only when Delete is chosen.
+        let selection = super::table_rows(&app.table.table_selection, t);
+        let selected = selection.binary_search(&row).is_ok();
+        Some((text, selected, if selected { selection.len() } else { 1 }))
     });
-    let Some((text, selected, acted)) = cell else {
+    let Some((text, selected, count)) = cell else {
         ui.close();
         return;
     };
     greyed(ui, tl!("Zoom To"), tl!("A standalone table has no features on the map."));
-    let several = acted.len() > 1;
+    let several = count > 1;
     let remove = if several { tl!("Remove This Row from Selection") } else { tl!("Remove from Selection") };
     if menu_row(ui, "", remove, "", selected).on_disabled_hover_text(tl!("This row isn't selected.")).clicked() {
         if let Some(t) = app.session.project.table(table) {
@@ -144,15 +146,20 @@ fn table_row(app: &mut RustGisApp, ui: &mut Ui, view: ViewKey, table: u32, row: 
     greyed(ui, tl!("Copy"), tl!("A standalone table's rows can't be copied as features."));
     copy_value(app, ui, text);
     ui.separator();
-    let n = acted.len().to_string();
+    let n = count.to_string();
     let delete = if several { crate::i18n::fmt("Delete {n} Rows", &[("n", n.as_str())]) } else { tl!("Delete").to_string() };
     // The Delete key deletes the table's selection: shown where that is what this row does.
     let shortcut = if selected { shortcut_text(ui.ctx(), app, "edit.delete") } else { String::new() };
-    let params = json!({"table": table, "rows": acted});
-    let why = app.session.why_blocked("edit.delete", &params).map(|why| tl!(why));
+    // Judged by the table alone, as the toolbar's Delete is: all the command's conditions read.
+    let why =
+        super::rows_moving(app, table).or_else(|| app.session.why_blocked("edit.delete", &json!({"table": table}))).map(|why| tl!(why));
     if menu_row(ui, "", &delete, &shortcut, why.is_none()).on_disabled_hover_text(why.unwrap_or_default()).clicked() {
+        let rows = match app.session.project.table(table) {
+            Some(t) if selected => super::table_rows(&app.table.table_selection, t).to_vec(),
+            _ => vec![row],
+        };
         // A refusal is said by `run`.
-        let _ = app.run("edit.delete", params);
+        let _ = app.run("edit.delete", json!({"table": table, "rows": rows}));
         ui.close();
     }
 }

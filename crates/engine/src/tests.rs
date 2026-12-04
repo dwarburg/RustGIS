@@ -1040,6 +1040,11 @@ fn a_standalone_tables_rows_are_deleted_by_number() {
     assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), layers, "the map's selection is left alone");
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+    // One row is said in the singular.
+    let mark = s.notice_mark();
+    s.run("edit.delete", &json!({"table": "sites", "rows": [1]})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text == "Deleted 1 row"));
+    s.run("edit.undo", &Value::Null).unwrap();
     // No rows named deletes nothing.
     assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": []})).unwrap(), json!({"deleted": 0}));
 
@@ -1060,6 +1065,11 @@ fn a_standalone_tables_rows_are_deleted_by_number() {
     }
     let err = s.run("edit.delete", &json!({"table": "sites", "rows": [7]})).unwrap_err();
     assert!(err.contains("no row 7") && err.contains("nothing was deleted"), "{err}");
+    // A row that isn't a whole number, and rows that aren't a list, say so.
+    for (rows, said) in [(json!([1.5]), "1.5 isn't a row number"), (json!([2.0]), "2.0 isn't a row number"), (json!(3), "rows is a list")] {
+        let err = s.run("edit.delete", &json!({"table": "sites", "rows": rows})).unwrap_err();
+        assert!(err.contains(said), "{rows}: {err}");
+    }
     s.run("edit.enable", &json!({"on": false})).unwrap();
     let err = s.run("edit.delete", &json!({"table": "sites", "rows": [0]})).unwrap_err();
     assert!(err.contains("editing is turned off"), "{err}");

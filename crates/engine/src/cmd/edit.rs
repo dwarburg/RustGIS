@@ -932,10 +932,12 @@ fn decimal_text(t: &str) -> Option<(Value, Cut)> {
 }
 
 fn delete(s: &mut Session, p: &Json) -> CmdResult {
-    if let Some(result) = land_table_edit(s, p, "edit.delete") {
-        return result;
-    }
+    // Only a call naming a table takes a prepared table result: a layer's Delete never lands one
+    // waiting for the table's own.
     if p.get("table").is_some_and(|t| !t.is_null()) {
+        if let Some(result) = land_table_edit(s, p, "edit.delete") {
+            return result;
+        }
         return delete_rows(s, p);
     }
     if p.get("rows").is_some_and(|r| !r.is_null()) {
@@ -976,14 +978,21 @@ fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
     let t = write_target(s, p)?;
     let Target::Table(_) = t else { return Err("rows are deleted from a standalone table (\"table\")".into()) };
     editing_on(s)?;
-    let rows = p.get("rows").and_then(Json::as_array).ok_or("rows is required: the row numbers to delete, such as [0, 3]")?;
+    let rows = match p.get("rows") {
+        None | Some(Json::Null) => return Err("rows is required: the row numbers to delete, such as [0, 3]".into()),
+        Some(Json::Array(rows)) => rows,
+        Some(other) => return Err(format!("rows is a list of row numbers, such as [0, 3], not {other}")),
+    };
     let ds = data_mut(s, t)?;
     let len = ds.features.len();
     let mut doomed = Vec::with_capacity(rows.len());
     for row in rows {
-        match row.as_u64().and_then(|r| usize::try_from(r).ok()) {
-            Some(r) if r < len => doomed.push(r),
-            _ => return Err(format!("the table has no row {row} (it has {len}, numbered from 0); nothing was deleted")),
+        match row.as_u64() {
+            Some(r) => match usize::try_from(r).ok().filter(|&r| r < len) {
+                Some(r) => doomed.push(r),
+                None => return Err(format!("the table has no row {row} (it has {len}, numbered from 0); nothing was deleted")),
+            },
+            None => return Err(format!("{row} isn't a row number: give whole numbers from 0; nothing was deleted")),
         }
     }
     doomed.sort_unstable();
@@ -999,7 +1008,7 @@ fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
         let mut kept = keep.into_iter();
         ds.features.retain_rows(|_| kept.next().unwrap_or(true));
     }
-    s.notify(format!("Deleted {n} rows"), false);
+    s.notify(if n == 1 { "Deleted 1 row".to_string() } else { format!("Deleted {n} rows") }, false);
     Ok(json!({"deleted": n}))
 }
 

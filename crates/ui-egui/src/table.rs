@@ -85,6 +85,15 @@ pub(crate) fn shown_table_selection(app: &RustGisApp) -> Option<(u32, Vec<usize>
     Some((table.id, table_rows(&app.table.table_selection, table).to_vec()))
 }
 
+/// Why standalone table `id`'s rows can't be deleted by number now: an edit of it is still to
+/// land, after which the numbers picked in the rows on screen would name other records.
+pub(crate) fn rows_moving(app: &RustGisApp, id: u32) -> Option<&'static str> {
+    let table = app.session.project.table(id)?;
+    app.reads
+        .writing_table(app.session.opened, id, &table.name)
+        .then_some("the table's last edit is still being made: delete once it has finished")
+}
+
 /// Select All in the standalone table the attribute table shows: every row. False when it shows
 /// none (a layer's view selects with `select.all`).
 pub(crate) fn select_all_shown_table(app: &mut RustGisApp) -> bool {
@@ -92,8 +101,11 @@ pub(crate) fn select_all_shown_table(app: &mut RustGisApp) -> bool {
         return false;
     }
     let Some(table) = app.session.table_standalone.and_then(|id| app.session.project.table(id)) else { return false };
+    // Every row, sorted and once each already: one list of exactly that size (8 bytes a row),
+    // with no copy to pass through `select_table_rows`.
     let rows: Vec<usize> = (0..table.dataset.features.len()).collect();
-    app.table.select_table_rows(table, &rows, "new");
+    let source = table.dataset.features.allocation_key();
+    app.table.table_selection.insert(table.id, TableSelection { instance: table.instance_id(), source, rows });
     true
 }
 
@@ -646,7 +658,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                 // rows, as many as the table has, go into the command only when
                                 // clicked, not on every frame the button is drawn.
                                 let delete = json!({"table": id});
-                                let why = none.or_else(|| app.session.why_blocked("edit.delete", &delete));
+                                let why = none.or_else(|| rows_moving(app, id)).or_else(|| app.session.why_blocked("edit.delete", &delete));
                                 if small_for_clicked(ui, app, "delete", "", "Delete selected rows", "edit.delete", &delete, why) {
                                     let rows = app
                                         .session

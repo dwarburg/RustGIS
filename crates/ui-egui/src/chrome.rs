@@ -1279,7 +1279,11 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && let Some((table, rows)) = crate::table::shown_table_selection(app)
         {
             let params = json!({"table": table, "rows": rows});
-            let why = if rows.is_empty() { Some("nothing is selected") } else { app.session.why_blocked("edit.delete", &params) };
+            let why = if rows.is_empty() {
+                Some("nothing is selected")
+            } else {
+                crate::table::rows_moving(app, table).or_else(|| app.session.why_blocked("edit.delete", &params))
+            };
             match why {
                 Some(why) => cannot_run(app, tl_raw!("Delete"), tl_raw!(why)),
                 None => {
