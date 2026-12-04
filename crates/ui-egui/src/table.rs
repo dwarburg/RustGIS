@@ -103,6 +103,14 @@ pub(crate) fn rows_moving(app: &RustGisApp, id: u32) -> Option<&'static str> {
     }
 }
 
+/// Why a Delete bound with its own `"table"` and `"rows"` (`p`) can't run now: as the toolbar's
+/// Delete, not while an edit of that table is still to land ([`rows_moving`]), whose rows the
+/// numbers would then be applied to, and otherwise as the command's conditions judge `p`.
+pub(crate) fn targeted_delete_refusal(app: &mut RustGisApp, p: &Value) -> Option<&'static str> {
+    let named = app.session.table_index(p).ok().and_then(|i| app.session.project.tables.get(i)).map(|t| t.id);
+    named.and_then(|id| rows_moving(app, id)).or_else(|| app.session.why_blocked("edit.delete", p))
+}
+
 /// Select All in the standalone table the attribute table shows: every row. False when it shows
 /// none (a layer's view selects with `select.all`).
 pub(crate) fn select_all_shown_table(app: &mut RustGisApp) -> bool {

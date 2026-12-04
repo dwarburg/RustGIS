@@ -1346,7 +1346,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         // A command that can't run now says why, as its greyed ribbon button does (#456).
         // Running out of undo or redo needs no word.
         // A targeted Delete is judged with the rows it names, not by the map's selection.
-        let why = if targeted_delete { app.session.why_blocked(id, &p) } else { why_disabled(app, id) };
+        let why = if targeted_delete { crate::table::targeted_delete_refusal(app, &p) } else { why_disabled(app, id) };
         if !matches!(id, "edit.undo" | "edit.redo")
             && let Some(why) = why
         {

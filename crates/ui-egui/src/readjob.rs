@@ -2290,8 +2290,14 @@ mod tests {
             assert!(app.run_by_user("edit.delete", json!({"table": named, "rows": [0]})).unwrap().get("started").is_some());
             assert!(crate::table::rows_moving(&app, table).is_some(), "the first delete hasn't landed: {named}");
             assert!(crate::table::rows_moving(&app, other).is_none(), "another table isn't waiting for it");
+            // A key bound to delete given rows waits too, whether it names the table by id or name.
+            for bound in [json!({"table": table, "rows": [0]}), json!({"table": "records", "rows": [0]})] {
+                assert!(crate::table::targeted_delete_refusal(&mut app, &bound).is_some(), "{bound} while {named} lands");
+            }
+            assert!(crate::table::targeted_delete_refusal(&mut app, &json!({"table": other, "rows": [0]})).is_none());
             landed(&mut app, 60);
             assert!(crate::table::rows_moving(&app, table).is_none(), "landed: {named}");
+            assert!(crate::table::targeted_delete_refusal(&mut app, &json!({"table": table, "rows": [0]})).is_none());
         }
         assert_eq!(column(&app), ["3"]);
     }
