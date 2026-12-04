@@ -154,9 +154,10 @@ fn table_row(app: &mut RustGisApp, ui: &mut Ui, view: ViewKey, table: u32, row: 
     let why =
         super::rows_moving(app, table).or_else(|| app.session.why_blocked("edit.delete", &json!({"table": table}))).map(|why| tl!(why));
     if menu_row(ui, "", &delete, &shortcut, why.is_none()).on_disabled_hover_text(why.unwrap_or_default()).clicked() {
+        // As runs of rows: a Select All is one value, not one a row.
         let rows = match app.session.project.table(table) {
-            Some(t) if selected => super::table_rows(&app.table.table_selection, t).to_vec(),
-            _ => vec![row],
+            Some(t) if selected => super::rows_param(super::table_rows(&app.table.table_selection, t)),
+            _ => json!([row]),
         };
         // A refusal is said by `run`.
         let _ = app.run("edit.delete", json!({"table": table, "rows": rows}));

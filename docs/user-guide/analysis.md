@@ -168,9 +168,9 @@ The `edit.*` commands take the table as `"table"` (its name or id) instead of `"
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
 `edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
 `"rows"`, which deletes them. As for a layer, a notice says when a field can't hold a value whole
-(a fraction in a whole-number field), and when an attribute names no field. A new row's attributes match exact field names first, then a unique
-match ignoring case; an ambiguous name is refused. When two keys reach the same field, a notice
-names the key left out.
+(a fraction in a whole-number field), and when an attribute names no field. A new row's
+attributes match exact field names first, then a unique match ignoring case; an ambiguous name is
+refused. When two keys reach the same field, a notice names the key left out.
 
 A table's rows live in the project, as they were copied in when it was added: edits change the
 project, not the CSV or other file the table came from. **Export Table** writes the edited table
@@ -185,17 +185,20 @@ saved with the project, selecting isn't an Undo step, and it is forgotten whenev
 rows change (a row added or deleted, a value edited, an Undo, by the view, a script or the
 command line), so it never points at another row. While the table is the pane in use (you last
 clicked in it), the Delete key deletes its selected rows and never the features selected on the
-map; click the map first to delete those. While an earlier edit of the table is still being made,
-its rows can't be deleted until that edit has finished. Scripts and the command line delete rows
-by number with `edit.delete`, giving `"table"` and `"rows"` (numbered from 0, the first row being
-0). As with the other table writes above, the AI Assistant can't delete a table's rows on the
+map; click the map first to delete those. Ctrl+A selects the table's rows there even while a
+layout is open. While an earlier edit of the table is still being made, its rows can't be
+deleted, and a value typed in one of its cells isn't written, until that edit has finished: the
+row numbers would name other records once it has. Scripts and the command line delete rows by
+number with `edit.delete`, giving `"table"` and `"rows"`: row numbers from 0, and `[first, last]`
+for a run of rows, both ends included (`[0, 3, [5, 9]]` deletes rows 0, 3 and 5 to 9). As with
+the other table writes above, the AI Assistant and MCP clients can't delete a table's rows on the
 desktop.
 
 ```text
 edit.setValue={"table":"sites","row":0,"field":"street","value":"Rue Cler"}
 edit.addFeature={"table":"sites","attributes":{"id":3,"street":"Quai Branly"}}
 edit.calculateField={"table":"sites","field":"visits","expression":"visits + 1"}
-edit.delete={"table":"sites","rows":[0,2]}
+edit.delete={"table":"sites","rows":[0,[2,4]]}
 ```
 
 <figure markdown="span">

@@ -29,7 +29,7 @@ pub fn commands() -> Vec<C> {
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
         C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection_or_table)
-            .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number] (with "table": the row numbers to delete, numbered from 0 as the read-rows tool's _row)}"#),
+            .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number|[first, last]] (with "table": the rows to delete, numbered from 0 as the read-rows tool's _row; [first, last] is a run of rows, both deleted)}"#),
         C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any, "classStyle"?: bool (a layer text field: ensure the applied class has a Unique Values colour rule, in the same undoable transaction)}"#),
@@ -971,44 +971,79 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
 
 /// `edit.delete` with `"table"`: deletes the `"rows"` of a standalone table, while editing is on.
 /// A table's selection is the attribute table's own, so the rows to delete come with the call.
-/// A row named twice is deleted once; a row the table doesn't have refuses the whole call, and
-/// nothing is deleted. Runs on the desktop table worker ([`table_ahead`]): the rows to keep are
-/// marked with progress and Cancel, then removed in one pass that can't be interrupted.
+/// A row is a number, or a run of rows `[first, last]` (both deleted), so that a large selection
+/// (every row of a table) is sent as one run. A row named twice is deleted once; a row the table
+/// doesn't have, or a run backwards, refuses the whole call, and nothing is deleted. Runs on the
+/// desktop table worker ([`table_ahead`]): the rows named are marked in a byte a row, counted with
+/// progress and Cancel, then removed in one pass that can't be interrupted.
 fn delete_rows(s: &mut Session, p: &Json) -> CmdResult {
     let t = write_target(s, p)?;
     let Target::Table(_) = t else { return Err("rows are deleted from a standalone table (\"table\")".into()) };
     editing_on(s)?;
     let rows = match p.get("rows") {
-        None | Some(Json::Null) => return Err("rows is required: the row numbers to delete, such as [0, 3]".into()),
+        None | Some(Json::Null) => return Err("rows is required: the row numbers to delete, such as [0, 3] or [[0, 9]]".into()),
         Some(Json::Array(rows)) => rows,
-        Some(other) => return Err(format!("rows is a list of row numbers, such as [0, 3], not {other}")),
+        Some(other) => return Err(format!("rows is a list of row numbers and [first, last] runs, such as [0, 3, [5, 9]], not {other}")),
     };
     let ds = data_mut(s, t)?;
     let len = ds.features.len();
-    let mut doomed = Vec::with_capacity(rows.len());
+    let row_at = |v: &Json| -> Result<usize, String> {
+        let r = v.as_u64().ok_or_else(|| format!("{v} isn't a row number: give whole numbers from 0; nothing was deleted"))?;
+        usize::try_from(r)
+            .ok()
+            .filter(|&r| r < len)
+            .ok_or_else(|| format!("the table has no row {v} (it has {len}, numbered from 0); nothing was deleted"))
+    };
+    // Every row and run checked before any is marked: one wrong refuses the whole call.
+    let mut runs = Vec::with_capacity(rows.len());
     for row in rows {
-        match row.as_u64() {
-            Some(r) => match usize::try_from(r).ok().filter(|&r| r < len) {
-                Some(r) => doomed.push(r),
-                None => return Err(format!("the table has no row {row} (it has {len}, numbered from 0); nothing was deleted")),
+        let run = match row {
+            Json::Array(pair) => match pair.as_slice() {
+                [first, last] => (row_at(first)?, row_at(last)?),
+                _ => return Err(format!("{row} isn't a run of rows: give [first, last]; nothing was deleted")),
             },
-            None => return Err(format!("{row} isn't a row number: give whole numbers from 0; nothing was deleted")),
+            one => {
+                let r = row_at(one)?;
+                (r, r)
+            }
+        };
+        if run.0 > run.1 {
+            return Err(format!("{row} runs backwards: give [first, last] with first ≤ last; nothing was deleted"));
+        }
+        runs.push(run);
+    }
+    // Runs that overlap or touch are merged first, so marking writes each row at most once
+    // however many times the call names it (a run repeated a hundred thousand times is one).
+    runs.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for (first, last) in runs {
+        match merged.last_mut() {
+            Some(prev) if first <= prev.1.saturating_add(1) => prev.1 = prev.1.max(last),
+            _ => merged.push((first, last)),
         }
     }
-    doomed.sort_unstable();
-    doomed.dedup();
-    let n = doomed.len();
-    if n > 0 {
-        rustgis_data::progress::begin(len);
-        let mut keep = vec![true; len];
-        for (i, k) in keep.iter_mut().enumerate() {
-            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
-            *k = doomed.binary_search(&i).is_err();
+    let mut keep = vec![true; len];
+    for (first, last) in merged {
+        if let Some(marked) = keep.get_mut(first..=last) {
+            marked.fill(false);
         }
+    }
+    rustgis_data::progress::begin(len);
+    let mut n = 0usize;
+    for k in &keep {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+        n += usize::from(!*k);
+    }
+    if n > 0 {
         let mut kept = keep.into_iter();
         ds.features.retain_rows(|_| kept.next().unwrap_or(true));
     }
-    s.notify(if n == 1 { "Deleted 1 row".to_string() } else { format!("Deleted {n} rows") }, false);
+    // Nothing named, nothing said.
+    match n {
+        0 => {}
+        1 => s.notify("Deleted 1 row".to_string(), false),
+        n => s.notify(format!("Deleted {n} rows"), false),
+    }
     Ok(json!({"deleted": n}))
 }
 

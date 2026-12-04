@@ -1156,9 +1156,12 @@ fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: boo
 /// Whether Select All's key is left alone, with `pane` in use: while text is typed or a text field
 /// has the focus (`in_text`: the key selects its text), and where there are no features to select
 /// (a layout, Model Designer, an attribute table showing neither a layer nor a standalone table).
+/// A standalone table's rows are selected with it while its table is the pane in use, a layout
+/// open or not.
 fn select_all_left_alone(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
+    let standalone_in_use = pane == Pane::Table && app.session.table_layer.is_none() && app.session.table_standalone.is_some();
     in_text
-        || app.session.active_layout.is_some()
+        || (app.session.active_layout.is_some() && !standalone_in_use)
         || app.mb.shown()
         || (pane == Pane::Table && app.session.table_layer.is_none() && app.session.table_standalone.is_none())
 }
@@ -1278,7 +1281,8 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && !targeted_delete
             && let Some((table, rows)) = crate::table::shown_table_selection(app)
         {
-            let params = json!({"table": table, "rows": rows});
+            // As runs of rows: a Select All is one value, not one a row.
+            let params = json!({"table": table, "rows": crate::table::rows_param(&rows)});
             let why = if rows.is_empty() {
                 Some("nothing is selected")
             } else {
@@ -2379,6 +2383,21 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// Ctrl+A is a standalone table's while its table is the pane in use, a layout open or not;
+    /// elsewhere a layout still leaves the key alone, and so does typing.
+    #[test]
+    fn select_all_reaches_a_standalone_table_while_a_layout_is_open() {
+        use crate::inuse::Pane;
+        let mut app = crate::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let added = app.run("layer.addDataText", serde_json::json!({"fileName": "sites.csv", "text": "Name\nEcho\n"})).unwrap();
+        app.session.table_standalone = added["id"].as_u64().and_then(|t| u32::try_from(t).ok());
+        app.run("layout.new", serde_json::json!({"name": "Sheet"})).unwrap();
+        assert!(app.session.active_layout.is_some());
+        assert!(!super::select_all_left_alone(&app, Pane::Table, false), "the table's rows");
+        assert!(super::select_all_left_alone(&app, Pane::Table, true), "text being typed keeps the key");
+        assert!(super::select_all_left_alone(&app, Pane::View, false), "the layout's, elsewhere");
+    }
+
     use super::*;
 
     /// A command and the Workflows section it opens are one extension's or no extension's, so

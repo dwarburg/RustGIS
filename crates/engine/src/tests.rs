@@ -1045,8 +1045,26 @@ fn a_standalone_tables_rows_are_deleted_by_number() {
     s.run("edit.delete", &json!({"table": "sites", "rows": [1]})).unwrap();
     assert!(s.notices_since(mark).iter().any(|n| n.text == "Deleted 1 row"));
     s.run("edit.undo", &Value::Null).unwrap();
-    // No rows named deletes nothing.
+    // No rows named deletes nothing, and says nothing.
+    let mark = s.notice_mark();
     assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": []})).unwrap(), json!({"deleted": 0}));
+    assert!(s.notices_since(mark).is_empty());
+    // A run of rows, [first, last], deletes both ends and those between; one overlapping a row
+    // named on its own deletes each once.
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": [[1, 2], 2]})).unwrap(), json!({"deleted": 2}));
+    assert_eq!(ids(&s), ["1", "4"]);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": [[0, 3]]})).unwrap(), json!({"deleted": 4}));
+    assert!(ids(&s).is_empty());
+    s.run("edit.undo", &Value::Null).unwrap();
+    // Runs that overlap, touch or repeat, in any order, delete each row once.
+    let many: Vec<Value> = std::iter::repeat_n(json!([0, 1]), 10_000).chain([json!([3, 3]), json!([1, 2]), json!(0)]).collect();
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": many})).unwrap(), json!({"deleted": 4}));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": [[2, 3], [0, 0]]})).unwrap(), json!({"deleted": 3}));
+    assert_eq!(ids(&s), ["2"]);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
 
     // Refused, and nothing changes.
     let before = (serde_json::to_value(&s.project.tables).unwrap(), serde_json::to_value(&s.map().layers).unwrap());
@@ -1066,7 +1084,16 @@ fn a_standalone_tables_rows_are_deleted_by_number() {
     let err = s.run("edit.delete", &json!({"table": "sites", "rows": [7]})).unwrap_err();
     assert!(err.contains("no row 7") && err.contains("nothing was deleted"), "{err}");
     // A row that isn't a whole number, and rows that aren't a list, say so.
-    for (rows, said) in [(json!([1.5]), "1.5 isn't a row number"), (json!([2.0]), "2.0 isn't a row number"), (json!(3), "rows is a list")] {
+    for (rows, said) in [
+        (json!([1.5]), "1.5 isn't a row number"),
+        (json!([2.0]), "2.0 isn't a row number"),
+        (json!(3), "rows is a list"),
+        (json!([[2, 1]]), "runs backwards"),
+        (json!([[0]]), "isn't a run of rows"),
+        (json!([[0, 1, 2]]), "isn't a run of rows"),
+        (json!([[0, 9]]), "no row 9"),
+        (json!([[0, 1], 9]), "no row 9"),
+    ] {
         let err = s.run("edit.delete", &json!({"table": "sites", "rows": rows})).unwrap_err();
         assert!(err.contains(said), "{rows}: {err}");
     }

@@ -103,6 +103,22 @@ pub(crate) fn rows_moving(app: &RustGisApp, id: u32) -> Option<&'static str> {
     }
 }
 
+/// `edit.delete`'s `"rows"` for a table's selected rows (sorted, once each): a row alone as its
+/// number, consecutive rows as one `[first, last]` run, so that every row of a large table goes
+/// as one value rather than one a row.
+pub(crate) fn rows_param(rows: &[usize]) -> Value {
+    let mut out = Vec::new();
+    let mut rest = rows.iter().copied().peekable();
+    while let Some(first) = rest.next() {
+        let mut last = first;
+        while rest.peek().is_some_and(|&next| Some(next) == last.checked_add(1)) {
+            last = rest.next().unwrap_or(last);
+        }
+        out.push(if first == last { json!(first) } else { json!([first, last]) });
+    }
+    Value::Array(out)
+}
+
 /// Why a Delete bound with its own `"table"` and `"rows"` (`p`) can't run now: as the toolbar's
 /// Delete, not while an edit of that table is still to land ([`rows_moving`]), whose rows the
 /// numbers would then be applied to, and otherwise as the command's conditions judge `p`.
@@ -677,12 +693,13 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                 let delete = json!({"table": id});
                                 let why = none.or_else(|| rows_moving(app, id)).or_else(|| app.session.why_blocked("edit.delete", &delete));
                                 if small_for_clicked(ui, app, "delete", "", "Delete selected rows", "edit.delete", &delete, why) {
+                                    // As runs of rows: a Select All is one value, not one a row.
                                     let rows = app
                                         .session
                                         .project
                                         .table(id)
-                                        .map(|tb| table_rows(&app.table.table_selection, tb).to_vec())
-                                        .unwrap_or_default();
+                                        .map(|tb| rows_param(table_rows(&app.table.table_selection, tb)))
+                                        .unwrap_or_else(|| json!([]));
                                     let _ = app.run_by_user("edit.delete", json!({"table": id, "rows": rows}));
                                 }
                                 small(ui, app, "field", "", "Add field", "ui.dialog", json!({"name": "addField", "table": id}), false);
@@ -925,7 +942,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                                 }
                                 None => row.index(),
                             };
-                            let sel = selection.contains(&r);
+                            // A table's selection is sorted and once each (`select_table_rows`, Select All): found by
+                            // halving, not by a scan per row and frame. A layer's isn't kept sorted.
+                            let sel = if is_layer { selection.contains(&r) } else { selection.binary_search(&r).is_ok() };
                             row.set_selected(sel);
                             let oid = ds.features.get(r).map(|f| f.id).unwrap_or(0);
                             // The row's cells and the text in them, one response for its menu,
@@ -1191,6 +1210,19 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                     let msg = crate::i18n::fmt(
                         "“{text}” isn't a {type} value: {field} is left as it was.",
                         &[("text", text.trim()), ("type", tl_raw!(fd.ty.label())), ("field", &fd.name)],
+                    );
+                    app.session.notify(msg, true);
+                    continue;
+                }
+                // A standalone table's value goes by row number: while an edit of the table is still
+                // to land (a Delete), the number would name another record once it has. Said, and
+                // nothing is written.
+                if let ViewKey::Table(id) = key
+                    && rows_moving(app, id).is_some()
+                {
+                    let msg = crate::i18n::fmt(
+                        "“{text}” wasn't written to {field}: the table's last edit is still being made. Type it again once it has finished.",
+                        &[("text", text.trim()), ("field", &fd.name)],
                     );
                     app.session.notify(msg, true);
                     continue;
@@ -1770,6 +1802,84 @@ mod tests {
         h.get_by_label("Copy Value").click();
         h.step();
         assert_eq!(h.state().ui.copy_out.as_deref(), Some("Delta"));
+    }
+
+    /// A value typed in a standalone table's cell while a Delete of its rows is still to land isn't
+    /// written (its row number would name another record once the Delete lands), and says so;
+    /// once it has landed, a value is written again. Only the table is drawn, so the Delete waits
+    /// until the test lands it.
+    #[test]
+    fn a_cell_isnt_written_while_a_delete_of_its_table_is_pending() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let added = app.run("layer.addDataText", json!({"fileName": "sites.csv", "text": "Name\nEcho\nFoxtrot\nGolf\n"})).unwrap();
+        let table = added["id"].as_u64().and_then(|t| u32::try_from(t).ok()).unwrap();
+        app.session.table_standalone = Some(table);
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        app.reads_off_frame = true;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            {
+                // The app's frame once, for its fonts; after that the table alone, which lands
+                // nothing.
+                let mut first = true;
+                move |ui, app: &mut RustGisApp| {
+                    if std::mem::take(&mut first) {
+                        app.logic(&ui.ctx().clone());
+                    }
+                    show(app, ui);
+                }
+            },
+            app,
+        );
+        h.run_steps(3);
+        let names = |h: &egui_kittest::Harness<RustGisApp>| -> Vec<String> {
+            let t = &h.state().session.project.table(table).unwrap().dataset;
+            (0..t.features.len()).map(|r| t.value(r, 0).to_string()).collect()
+        };
+        let edit_row = |h: &mut egui_kittest::Harness<RustGisApp>, row: usize, text: &str| {
+            let t = h.state().session.project.table(table).unwrap();
+            let (fid, fields, instance) = (t.dataset.features.row(row).unwrap().id(), t.dataset.fields.clone(), Some(t.instance_id()));
+            h.state_mut().table.editing = Some(CellEdit::new(ViewKey::Table(table), fid, 0, String::new(), &fields, instance));
+            h.run_steps(2);
+            h.event(egui::Event::Text(text.into()));
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(2);
+        };
+        assert!(h.state_mut().run_by_user("edit.delete", json!({"table": table, "rows": [0]})).unwrap().get("started").is_some());
+        let mark = h.state().session.notice_mark();
+        edit_row(&mut h, 1, "Zulu");
+        assert!(
+            h.state().session.notices_since(mark).iter().any(|n| n.text.contains("wasn't written") && n.text.contains("Zulu")),
+            "said: {:?}",
+            h.state().session.notices_since(mark)
+        );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "the delete never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the queued table delete lands on its worker
+        }
+        h.run_steps(2);
+        assert_eq!(names(&h), ["Foxtrot", "Golf"], "the delete landed and no value went to another record");
+        edit_row(&mut h, 0, "Zulu");
+        // The value is a table write too, on the worker: landed here as the Delete was.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "the value never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the queued cell write lands on its worker
+        }
+        assert_eq!(names(&h), ["Zulu", "Golf"], "with nothing pending, the value is written");
+    }
+
+    /// A table's selected rows go to `edit.delete` as runs: consecutive rows as one `[first, last]`,
+    /// a row alone as its number, so every row of a large table is one value.
+    #[test]
+    fn selected_rows_are_sent_as_runs() {
+        assert_eq!(rows_param(&[]), json!([]));
+        assert_eq!(rows_param(&[4]), json!([4]));
+        assert_eq!(rows_param(&[0, 1, 2, 5, 7, 8]), json!([[0, 2], 5, [7, 8]]));
+        let all: Vec<usize> = (0..1_000_000).collect();
+        assert_eq!(rows_param(&all), json!([[0, 999_999]]));
+        assert_eq!(rows_param(&[usize::MAX - 1, usize::MAX]), json!([[usize::MAX - 1, usize::MAX]]));
     }
 
     /// A standalone table's rows are selected as a layer's are (a click picks one, Ctrl-click adds
