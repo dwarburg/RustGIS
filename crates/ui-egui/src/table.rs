@@ -86,12 +86,21 @@ pub(crate) fn shown_table_selection(app: &RustGisApp) -> Option<(u32, Vec<usize>
 }
 
 /// Why standalone table `id`'s rows can't be deleted by number now: an edit of it is still to
-/// land, after which the numbers picked in the rows on screen would name other records.
+/// land, after which the numbers picked in the rows on screen would name other records. Only the
+/// desktop queues table edits; in the browser each runs as it is asked, so none is ever pending.
 pub(crate) fn rows_moving(app: &RustGisApp, id: u32) -> Option<&'static str> {
-    let table = app.session.project.table(id)?;
-    app.reads
-        .writing_table(app.session.opened, id, &table.name)
-        .then_some("the table's last edit is still being made: delete once it has finished")
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let table = app.session.project.table(id)?;
+        app.reads
+            .writing_table(app.session.opened, id, &table.name)
+            .then_some("the table's last edit is still being made: delete once it has finished")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, id);
+        None
+    }
 }
 
 /// Select All in the standalone table the attribute table shows: every row. False when it shows

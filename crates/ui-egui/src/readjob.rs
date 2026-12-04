@@ -45,7 +45,9 @@ impl Reads {
     }
     /// Whether a write to standalone table `id` (named `name`) of the project opened as `opened`
     /// is under way or waiting. Until it lands, row numbers picked in the rows on screen would be
-    /// applied to the rows it leaves: a second Delete would remove other records.
+    /// applied to the rows it leaves: a second Delete would remove other records. The desktop's
+    /// only: the browser queues no table edits (see [`crate::table::rows_moving`]).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn writing_table(&self, opened: u64, id: u32, name: &str) -> bool {
         let names = |t: &Value| match t {
             Value::Number(n) => n.as_u64() == Some(u64::from(id)),
