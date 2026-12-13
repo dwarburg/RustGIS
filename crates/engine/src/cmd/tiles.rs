@@ -261,6 +261,12 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     // A zoom range: kept where the layer uses it, fitted to whole levels from 0 to MAX_ZOOM as a
     // loss (a QGIS project's or a service's range comes here too, so it isn't refused); said to be
     // ignored where the layer reads its own (#4088).
+    // A zoom given as something other than a number is refused, not dropped without a word.
+    for key in ["minZoom", "maxZoom"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) && f(p, key).is_none() {
+            return Err(format!("{key} is a number"));
+        }
+    }
     let given = [("minZoom", f(p, "minZoom")), ("maxZoom", f(p, "maxZoom"))];
     let (mut zoom_fitted, mut zoom_ignored) = (None, None);
     if takes_zoom_range(&t) {
@@ -1605,6 +1611,13 @@ mod tests {
             .unwrap();
         assert_eq!(zooms(&s, "Whole"), (3, 17));
         assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+        // A zoom that isn't a number is refused, adding nothing, not dropped without a word.
+        let count = s.map().tiles.len();
+        for bad in [json!("twelve"), json!(true), json!([])] {
+            let err = s.run("map.addTiles", &json!({"url": "https://t.example.com/{z}/{x}/{y}.png", "minZoom": bad})).unwrap_err();
+            assert_eq!(err, "minZoom is a number", "{bad}");
+            assert_eq!(s.map().tiles.len(), count, "{bad}");
+        }
         // A TileJSON reads its own: the range is left out and that is said, so the layer keeps a
         // range it can be reopened with (not 16 to its fallback 14, repaired on reading).
         let mark = s.notice_mark();

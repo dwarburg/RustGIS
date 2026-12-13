@@ -630,8 +630,22 @@ fn add_styled_layer(
             if let Some(z) = zmin {
                 q["minZoom"] = json!(z);
             }
-            if let Some(z) = zmax {
-                q["maxZoom"] = json!(z);
+            match (zmin, zmax) {
+                (_, Some(z)) => q["maxZoom"] = json!(z),
+                // A zmin above the default top level (14 for vector tiles, 19 for pictures), with no
+                // zmax: map.addTiles would refuse the range, so the layer would be lost. Taken as
+                // its only level, and said.
+                (Some(min), None) => {
+                    let top: u8 = if *vector { 14 } else { 19 };
+                    if *min > top {
+                        q["maxZoom"] = json!(min);
+                        report.approximated(
+                            name,
+                            format!("its zmin {min} with no zmax, above the default top level {top}: drawn at level {min} only"),
+                        );
+                    }
+                }
+                (None, None) => {}
             }
             let before = s.active_layer;
             let added = s.run_part("map.addTiles", &q)?;
@@ -3525,6 +3539,41 @@ mod tests {
         assert_eq!(first_names(&names[..2]), "t1, t2");
         assert_eq!(first_names(&names[..5]), "t1, t2, t3, t4, t5");
         assert_eq!(first_names(&names), "t1, t2, t3, t4, t5 and 2 more");
+    }
+
+    /// An XYZ layer whose zmin is above the default top level, with no zmax, is kept (its zmin as
+    /// its only level) and said, not lost to map.addTiles's refusal of a range that draws nothing.
+    #[test]
+    fn an_xyz_zmin_above_the_default_top_level_keeps_the_layer() {
+        for (vector, zmin, kept, said) in [(true, 16, (16, 16), true), (false, 20, (20, 20), true), (true, 12, (12, 14), false)] {
+            let layer = qgis::ProjectLayer {
+                id: "l".into(),
+                name: "deep".into(),
+                provider: "wms".into(),
+                source: qgis::Source::Xyz {
+                    url: "https://e.org/{z}/{x}/{y}.pbf".into(),
+                    zmin: Some(zmin),
+                    zmax: None,
+                    vector,
+                    style: None,
+                },
+                crs: None,
+                kind: if vector { "vector" } else { "raster" }.into(),
+                vector: false,
+                visible: true,
+                group: None,
+                checked: true,
+                definition_query: None,
+                style: qgis::Style::default(),
+                annotations: Vec::new(),
+            };
+            let mut s = Session::new(crate::Project::default());
+            let (mut tile, mut connections, mut report) = (None, 0, Report::default());
+            add_layer(&mut s, &layer, false, None, &mut tile, &mut connections, &mut report).unwrap();
+            let t = s.map().tiles.first().unwrap();
+            assert_eq!((t.min_zoom, t.max_zoom), kept, "{vector} {zmin}");
+            assert_eq!(report.notes.iter().any(|n| n.text.contains("with no zmax")), said, "{vector} {zmin}: {:?}", report.notes);
+        }
     }
 
     /// A heat map style on a layer drawn as tiles isn't drawn: said where the layer is added.
