@@ -3281,7 +3281,7 @@ impl RasterStyle {
             }
             (RasterRenderer::Colormap { .. }, ClassRef::Index(_)) => Err("Colormap classes are named by their value, not by number".into()),
             (RasterRenderer::Colormap { .. }, ClassRef::Other) => Err("Colormap has no <all other values> class".into()),
-            (RasterRenderer::Classify { band, ramp, breaks, class_labels, class_colors, .. }, ClassRef::Index(i)) => {
+            (RasterRenderer::Classify { band, method, ramp, breaks, class_labels, class_colors, .. }, ClassRef::Index(i)) => {
                 let n = breaks.len();
                 let hi = *breaks.get(*i).ok_or_else(|| format!("no class {i}: this renderer has {n} (0 to {})", n.saturating_sub(1)))?;
                 let lo = if *i == 0 {
@@ -3298,7 +3298,7 @@ impl RasterStyle {
                     }
                 }
                 let current_color = class_colors.get(i).copied().unwrap_or(default_color);
-                let default_label = format!("{} – {}", fmt_num(lo), fmt_num(hi));
+                let default_label = classify_range(*method, *i, lo, hi);
                 match label {
                     Some(t) if t.is_empty() || t == default_label => {
                         class_labels.remove(i);
@@ -3425,6 +3425,38 @@ pub fn classify_masked(r: &Raster, band: usize, classes: usize, method: ClassMet
         class_labels: BTreeMap::new(),
         class_colors: BTreeMap::new(),
     }
+}
+
+/// A Classify renderer on class bounds typed by hand (#4074): the classes' upper bounds, sorted
+/// and each once, closed by the band's largest value when they stop short of it, so every pixel
+/// has a class. At most 32 classes, that one included. Pixels are held as `f32`, so each bound is
+/// taken at the `f32` nearest it: a pixel of 0.1 then falls in the class "≤ 0.1", as the legend
+/// says, and not in the next one. A bound beyond `f32`'s range is refused.
+pub fn classify_manual(r: &Raster, band: usize, breaks: &[f64], ramp: Ramp) -> Result<RasterRenderer, String> {
+    if let Some(far) = breaks.iter().find(|b| b.abs() > f64::from(f32::MAX)) {
+        return Err(format!("manual break {far:e} is beyond a raster's values (at most {:e} either way)", f32::MAX));
+    }
+    let typed: Vec<f64> = breaks.iter().map(|b| f64::from(*b as f32)).collect();
+    // The band's statistics, which a raster read in place may take from an overview: a pixel past
+    // their largest value is drawn in the last class, as with the other methods.
+    let top = r.bands.get(band).map(|b| &b.stats).filter(|s| s.count > 0).map(|s| s.max).filter(|v| v.is_finite());
+    let breaks = crate::symbology::manual_bounds_up_to(&typed, f64::is_finite, top, 32, "Classify")?;
+    Ok(RasterRenderer::Classify {
+        band,
+        method: ClassMethod::Manual,
+        ramp,
+        classes: breaks.len(),
+        breaks,
+        class_labels: BTreeMap::new(),
+        class_colors: BTreeMap::new(),
+    })
+}
+
+/// A Classify class's legend label when it has none of its own: its range, from `lo` (the band's
+/// smallest value for the first class, else the bound before) to its bound `hi`. A manual first
+/// class reads "≤ hi": its bound is typed, so the band's smallest value may lie above it.
+pub fn classify_range(method: ClassMethod, i: usize, lo: f64, hi: f64) -> String {
+    if method == ClassMethod::Manual && i == 0 { format!("≤ {}", fmt_num(hi)) } else { format!("{} – {}", fmt_num(lo), fmt_num(hi)) }
 }
 
 /// A Unique Values renderer over a band's distinct whole numbers (at most [`MAX_UNIQUE_VALUES`]).
@@ -3983,13 +4015,13 @@ impl RasterLayer {
         let stats = |band: usize| masked.as_ref().and_then(|m| m.first()).or_else(|| r.bands.get(band).map(|b| &b.stats));
         let mask = &self.style.mask;
         match &self.style.renderer {
-            RasterRenderer::Classify { ramp, breaks, band, class_labels, class_colors, .. } => {
+            RasterRenderer::Classify { method, ramp, breaks, band, class_labels, class_colors, .. } => {
                 let mut lo = stats(*band).map(|s| s.min).unwrap_or(0.0);
                 let mut rows = Vec::with_capacity(breaks.len().min(limit));
                 let mut unlisted = 0usize;
                 for (i, b) in breaks.iter().enumerate() {
                     if rows.len() < limit {
-                        let range = format!("{} – {}", fmt_num(lo), fmt_num(*b));
+                        let range = classify_range(*method, i, lo, *b);
                         let (label, custom_label) = match class_labels.get(&i) {
                             Some(custom) => (custom.clone(), true),
                             None => (range, false),
@@ -4103,13 +4135,13 @@ impl RasterLayer {
                 RasterLegend::Channel { color: Rgba::rgb(0x43, 0xA0, 0x47), label: band_name(*green) },
                 RasterLegend::Channel { color: Rgba::rgb(0x1E, 0x88, 0xE5), label: band_name(*blue) },
             ],
-            RasterRenderer::Classify { ramp, breaks, band, class_labels, class_colors, .. } => {
+            RasterRenderer::Classify { method, ramp, breaks, band, class_labels, class_colors, .. } => {
                 let mut lo = stats(*band).map(|s| s.min).unwrap_or(0.0);
                 breaks
                     .iter()
                     .enumerate()
                     .map(|(i, b)| {
-                        let range = format!("{} – {}", fmt_num(lo), fmt_num(*b));
+                        let range = classify_range(*method, i, lo, *b);
                         lo = *b;
                         let label = class_labels.get(&i).cloned().unwrap_or(range);
                         let color = class_colors.get(&i).copied().unwrap_or_else(|| ramp.pick(i, breaks.len()));
@@ -6535,12 +6567,14 @@ mod tests {
     }
 
     /// A new sun from the same owner stops the work for its last one, unless it is done; another
-    /// owner's (a copy on another map) goes on.
+    /// owner's (a copy on another map) goes on. The work is held before it traces until the end,
+    /// so each sun left is still under way, whatever the computer's speed.
     #[test]
     fn a_new_sun_supersedes_the_owners_last_work() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 30.0, pixel_height: -30.0 };
-        let data: Vec<f32> = (0..1200 * 1200).map(|i| (((i % 1200) as f32 / 7.0).sin() * 300.0) + (i / 1200) as f32).collect();
-        let r = Raster::new("hills", 1200, 1200, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let data: Vec<f32> = (0..120 * 120).map(|i| (((i % 120) as f32 / 7.0).sin() * 300.0) + (i / 120) as f32).collect();
+        let r = Raster::new("hills", 120, 120, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let hold = hold_cast_shadows();
         let mut rl = RasterLayer::from_path(r, "hills.tif");
         let lit = |rl: &mut RasterLayer, az: f64| {
             rl.style.renderer = grey_relief(az, 10.0, 1.0, 1.0, 0.0);
@@ -6579,6 +6613,7 @@ mod tests {
         lit(&mut rl, 30.0);
         rl.cast_shadows(false, (0, 1), || {});
         assert!(left.is_done() || (left.stop.load(std::sync::atomic::Ordering::SeqCst) && work_of(&rl, 40.0).is_none()));
+        drop(hold);
         assert!(matches!(copy.cast_shadows(true, (9, 1), || {}), CastShadows::Ready(_)));
         // Waited for, the latest is drawn.
         assert!(matches!(rl.cast_shadows(true, (0, 1), || {}), CastShadows::Ready(_)));
@@ -6627,8 +6662,8 @@ mod tests {
     #[test]
     fn who_joins_work_under_way_is_told_when_it_lands() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 30.0, pixel_height: -30.0 };
-        let data: Vec<f32> = (0..800 * 800).map(|i| ((i % 800) as f32 * 0.01) + ((i / 800) as f32 * 0.01)).collect();
-        let r = Raster::new("plain", 800, 800, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let data: Vec<f32> = (0..100 * 100).map(|i| ((i % 100) as f32 * 0.01) + ((i / 100) as f32 * 0.01)).collect();
+        let r = Raster::new("plain", 100, 100, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
         let mut rl = RasterLayer::from_path(r, "plain.tif");
         rl.style.renderer = grey_relief(135.0, 3.0, 1.0, 1.0, 0.0);
         let (sent, landings) = std::sync::mpsc::channel::<&'static str>();
