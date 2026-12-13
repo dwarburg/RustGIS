@@ -3013,11 +3013,19 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                 p[key] = json!(v.trim());
             }
         }
-        if let Some(z) = parse_number_field(&app.dialogs.d, "Minimum zoom")? {
-            p["minZoom"] = json!(z);
-        }
-        if let Some(z) = parse_number_field(&app.dialogs.c, "Maximum zoom")? {
-            p["maxZoom"] = json!(z);
+        // What is typed is refused unless it's a zoom level, rather than fitted to one as
+        // map.addTiles fits a QGIS project's or a service's (#4088).
+        for (key, text, what) in [("minZoom", &app.dialogs.d, "Minimum zoom"), ("maxZoom", &app.dialogs.c, "Maximum zoom")] {
+            if let Some(z) = parse_number_field(text, what)? {
+                let max = f64::from(rustgis_engine::map::tiles::MAX_ZOOM);
+                if z.fract() != 0.0 || !(0.0..=max).contains(&z) {
+                    return Err(crate::i18n::fmt(
+                        "{what} is a whole number from 0 to {max}",
+                        &[("what", tl_raw!(what)), ("max", &max.to_string())],
+                    ));
+                }
+                p[key] = json!(z);
+            }
         }
         app.run("map.addTiles", p).map(|_| ())
     })
@@ -6023,7 +6031,11 @@ mod tests {
     fn add_tiles_takes_a_minimum_zoom() {
         use egui_kittest::kittest::Queryable;
 
-        for (min, added) in [("12", true), ("twelve", false)] {
+        // Typed, a value that isn't a zoom level is refused (map.addTiles would fit it).
+        const FROM_0_TO_24: &str = "Minimum zoom is a whole number from 0 to 24";
+        for (min, error) in
+            [("12", None), ("twelve", Some("Minimum zoom must be a number")), ("12.5", Some(FROM_0_TO_24)), ("25", Some(FROM_0_TO_24))]
+        {
             let mut app = RustGisApp::with_sample();
             app.run("project.new", json!({})).unwrap();
             app.run("ui.dialog", json!({"name": "addTiles"})).unwrap();
@@ -6035,12 +6047,13 @@ mod tests {
             h.get_by_label("Add").click();
             h.run_steps(3);
             let ranges: Vec<_> = h.state().session.map().tiles.iter().map(|t| (t.min_zoom, t.max_zoom)).collect();
-            if added {
-                assert_eq!(ranges, [(12, 16)]);
-            } else {
-                assert!(ranges.is_empty(), "{ranges:?}");
-                let error = h.state().dialogs.error.clone().unwrap_or_default();
-                assert!(error.contains("Minimum zoom must be a number"), "{error}");
+            match error {
+                None => assert_eq!(ranges, [(12, 16)]),
+                Some(expected) => {
+                    assert!(ranges.is_empty(), "{min}: {ranges:?}");
+                    let shown = h.state().dialogs.error.clone().unwrap_or_default();
+                    assert!(shown.contains(expected), "{min}: {shown}");
+                }
             }
         }
     }
