@@ -243,11 +243,11 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     if kind != TileKind::Raster {
         t.max_zoom = 14;
     }
-    // A zoom range: kept where the layer uses it, fitted to whole levels from 0 to MAX_ZOOM with a
-    // notice (a QGIS project's or a service's range comes here too, so it isn't refused); said to
-    // be ignored where the layer reads its own (#4088).
+    // A zoom range: kept where the layer uses it, fitted to whole levels from 0 to MAX_ZOOM as a
+    // loss (a QGIS project's or a service's range comes here too, so it isn't refused); said to be
+    // ignored where the layer reads its own (#4088).
     let given = [("minZoom", f(p, "minZoom")), ("maxZoom", f(p, "maxZoom"))];
-    let mut zoom_notice = None;
+    let (mut zoom_fitted, mut zoom_ignored) = (None, None);
     if takes_zoom_range(&t) {
         let mut fitted = Vec::new();
         for (key, z) in given {
@@ -268,12 +268,12 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
             return Err(above_max((t.min_zoom, from(&given[0])), (t.max_zoom, from(&given[1]))));
         }
         if !fitted.is_empty() {
-            zoom_notice = Some(format!("took {} (zoom levels are whole numbers from 0 to {MAX_ZOOM})", fitted.join(" and ")));
+            zoom_fitted = Some(fitted.join(" and "));
         }
     } else {
         let ignored: Vec<&str> = given.iter().filter(|(_, z)| z.is_some()).map(|(key, _)| *key).collect();
         if !ignored.is_empty() {
-            zoom_notice = Some(format!("ignored {}: {ZOOM_OF_ITS_OWN}", ignored.join(" and ")));
+            zoom_ignored = Some(format!("ignored {}: {ZOOM_OF_ITS_OWN}", ignored.join(" and ")));
         }
     }
     if let Some(n) = f(p, "tileSize") {
@@ -390,7 +390,17 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     if let Some(decoded) = decoded_template {
         s.notify(decoded.notice(&repaired_name), false);
     }
-    if let Some(notice) = zoom_notice {
+    // A value changed to the nearest level is a loss, so --strict sees it; a range ignored is not.
+    if let Some(fitted) = zoom_fitted {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ChangedRepaired,
+            crate::notice_text::NoticeText::format(
+                "'{layer}': took {fitted} (zoom levels are whole numbers from 0 to 24)",
+                [("layer", repaired_name.clone().into()), ("fitted", fitted.into())],
+            ),
+        );
+    }
+    if let Some(notice) = zoom_ignored {
         s.notify(format!("'{repaired_name}': {notice}"), false);
     }
     for notice in crate::project::tile_notices(repairs, &repaired_name) {
@@ -1570,8 +1580,10 @@ mod tests {
         let odd = json!({"url": "https://o.example.com/{z}/{x}/{y}.png", "name": "Odd", "minZoom": 2.5, "maxZoom": 30});
         s.run("map.addTiles", &odd).unwrap();
         assert_eq!(zooms(&s, "Odd"), (2, 24));
-        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(notices, ["'Odd': took minZoom 2.5 as 2 and maxZoom 30 as 24 (zoom levels are whole numbers from 0 to 24)"]);
+        // A loss with its code, so --strict sees it.
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss)).collect();
+        let fitted = "'Odd': took minZoom 2.5 as 2 and maxZoom 30 as 24 (zoom levels are whole numbers from 0 to 24)";
+        assert_eq!(notices, [(fitted.to_string(), Some(rustgis_data::loss::LossCode::ChangedRepaired))]);
         // Whole levels in range: kept, nothing said.
         let mark = s.notice_mark();
         s.run("map.addTiles", &json!({"url": "https://w.example.com/{z}/{x}/{y}.png", "name": "Whole", "minZoom": 3, "maxZoom": 17}))
@@ -1584,7 +1596,8 @@ mod tests {
         let deep = json!({"url": "https://deep.example.com/tiles.json", "kind": "vector", "name": "Deep", "minZoom": 16});
         s.run("map.addTiles", &deep).unwrap();
         assert_eq!(zooms(&s, "Deep"), (0, 14));
-        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(notices, [format!("'Deep': ignored minZoom: {}", super::ZOOM_OF_ITS_OWN)]);
+        // An ignored parameter, not a loss: no code.
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss)).collect();
+        assert_eq!(notices, [(format!("'Deep': ignored minZoom: {}", super::ZOOM_OF_ITS_OWN), None)]);
     }
 }
