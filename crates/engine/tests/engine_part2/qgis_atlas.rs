@@ -39,7 +39,7 @@ fn a_layouts_atlas_comes_in_as_its_map_series() {
     assert_eq!(l.name, "Atlas");
     let series = l.series.clone().unwrap();
     assert_eq!((series.layer.as_str(), series.name_field.as_str(), series.page), ("polygons", "name", 0));
-    assert!((series.margin - (1.25 / rustgis_map::layout::FIT_MARGIN - 1.0) / 2.0).abs() < 1e-12);
+    assert!((series.margin - 0.125).abs() < 1e-12, "{}", series.margin);
     assert!((l.element(series.frame).unwrap().x - 10.0).abs() < 1e-9);
     assert!(!notes.iter().any(|n| n.contains("atlas")), "{notes:?}");
     // Shown as the series' first page shows it: stepping to it changes nothing.
@@ -174,9 +174,8 @@ fn a_series_page_frames_a_small_feature_with_its_margin_alone() {
     for (layer, margin) in [("polygons", 0.1), ("points", 0.1)] {
         s.run("layout.series", &json!({"layout": "Atlas", "frame": frame, "layer": layer, "margin": margin})).unwrap();
         s.run("layout.seriesPage", &json!({"layout": "Atlas", "page": 2})).unwrap();
-        let feature = s.map().layer_by_name(layer).unwrap().rows_extent([2]);
-        let pad = if layer == "points" { 0.01 } else { 0.0 };
-        let (c, scale) = rustgis_map::layout::fit_scale(s.map(), &feature.padded(margin, pad), w, h).unwrap();
+        let plane = rustgis_map::layout::series_plane(s.map().layer_by_name(layer).unwrap(), &s.map().flat(), 2, margin);
+        let (c, scale) = rustgis_map::layout::fit_scale_plane_exact(s.map(), &plane, (w, h), 0.0).unwrap();
         let got = shown(&s, frame);
         assert!((got.0.x - c.x).abs() < 1e-12 && (got.0.y - c.y).abs() < 1e-12 && (got.1 - scale).abs() < 1e-6, "{layer}");
     }

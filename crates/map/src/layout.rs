@@ -563,6 +563,35 @@ pub fn series_extent(e: &rustgis_geom::Extent, margin: f64) -> rustgis_geom::Ext
     e.padded(margin, if point { 0.01 } else { 0.0 })
 }
 
+/// What a map series' frame shows of page `row` of its index `layer`, in the map coordinates of
+/// `flat`, for [`fit_scale_plane_exact`] (#4496): the box round the feature as the map draws it
+/// ([`crate::projection::Flat::held`]), with `margin` of its width and height on each side, so a
+/// margin of 0 fits the feature edge to edge. Of a feature partly past what the map's projection
+/// shows (beyond an orthographic map's horizon), the part it shows; of one with places that
+/// can't be given in longitude/latitude, or none the map shows, its longitude/latitude box drawn
+/// on the map. A lone point, which has no size to take a margin of, gets 0.01° round it
+/// ([`series_extent`]). Empty for a feature without geometry.
+pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, margin: f64) -> rustgis_geom::Extent {
+    let lonlat = layer.rows_extent([row]);
+    if lonlat.is_empty() {
+        return rustgis_geom::Extent::EMPTY;
+    }
+    if lonlat.width() <= 0.0 && lonlat.height() <= 0.0 {
+        return flat.extent(&series_extent(&lonlat, margin));
+    }
+    let finite = |e: &rustgis_geom::Extent| !e.is_empty() && [e.min_x, e.min_y, e.max_x, e.max_y].iter().all(|v| v.is_finite());
+    let drawn = layer
+        .dataset
+        .features
+        .geometry(row)
+        .zip(flat.held(layer.dataset.coord_crs()).ok())
+        .map(|(g, held)| held.geometry(g))
+        .filter(|(_, lost)| !lost)
+        .map(|(g, _)| g.extent())
+        .filter(finite);
+    drawn.unwrap_or_else(|| flat.extent(&lonlat)).padded(margin, 0.0)
+}
+
 /// The index layer currently cannot resolve map series rows.
 #[derive(Clone, Debug)]
 pub struct IncompleteSeriesIndex<'a> {

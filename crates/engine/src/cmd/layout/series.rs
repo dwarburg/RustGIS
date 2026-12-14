@@ -84,12 +84,24 @@ pub(in crate::cmd::layout) fn series_page(s: &mut Session, p: &Value) -> CmdResu
             .ok_or_else(|| format!("page must be 0 to {}", n.saturating_sub(1)))?,
         None => return Err("page is required".into()),
     };
-    // The page's feature extent, with the series margin.
-    // A feature without geometry (common in CSV and GeoJSON) leaves the frame where it was.
-    let e = layer.rows_extent([page]);
+    // The page's feature as the frame's map draws it, with the series margin, fitted edge to edge
+    // (#4496). A feature without geometry (common in CSV and GeoJSON) leaves the frame where it was.
     let name = if page < n { rustgis_map::layout::series_page_name(layer, field, page) } else { String::new() };
-    if !e.is_empty() {
-        set_frame(s, li, sr.frame, &rustgis_map::layout::series_extent(&e, sr.margin))?;
+    let placed = if layer.rows_extent([page]).is_empty() {
+        None
+    } else {
+        let el = l.element(sr.frame).ok_or("no such frame")?;
+        let ElementKind::MapFrame { bearing, .. } = &el.kind else { return Err("no such frame".into()) };
+        let m = frame_map(s, l, sr.frame)?;
+        let plane = rustgis_map::layout::series_plane(layer, &m.flat(), page, sr.margin);
+        Some(rustgis_map::layout::fit_scale_plane_exact(m, &plane, (el.w, el.h), *bearing).ok_or("nothing to zoom to")?)
+    };
+    if let Some((c, sc)) = placed
+        && let Some(ElementKind::MapFrame { center, scale, .. }) =
+            s.project.layouts.get_mut(li).and_then(|l| l.element_mut(sr.frame)).map(|e| &mut e.kind)
+    {
+        *center = c;
+        *scale = sc;
     }
     if let Some(sr) = s.project.layouts.get_mut(li).and_then(|l| l.series.as_mut()) {
         sr.page = page;

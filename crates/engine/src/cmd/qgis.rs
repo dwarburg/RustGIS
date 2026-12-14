@@ -1868,8 +1868,16 @@ fn land_series(
     // layout's clamp, said there.
     if let Some(e) = layout.element_mut(read.frame) {
         let extent = shown.rows_extent([0]);
-        let padded = rustgis_map::layout::series_extent(&extent, read.margin);
-        let fit = (!extent.is_empty()).then(|| rustgis_map::layout::fit_scale(map, &padded, e.w, e.h)).flatten();
+        let fit = (!extent.is_empty())
+            .then(|| {
+                let bearing = match &e.kind {
+                    ElementKind::MapFrame { bearing, .. } => *bearing,
+                    _ => 0.0,
+                };
+                let plane = rustgis_map::layout::series_plane(shown, &map.flat(), 0, read.margin);
+                rustgis_map::layout::fit_scale_plane_exact(map, &plane, (e.w, e.h), bearing)
+            })
+            .flatten();
         series.unplaced += once * usize::from(fit.is_none());
         if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
             *center = c;
