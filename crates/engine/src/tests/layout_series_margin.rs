@@ -96,3 +96,17 @@ fn a_series_in_a_turned_frame_fits_its_sheet_turned() {
     let wanted = (1_500.0 * sin + 1_000.0 * cos) / 1_000.0;
     assert!((turned / upright - wanted).abs() < 1e-6, "1:{turned} turned, 1:{upright} upright, wanted {wanted} times");
 }
+
+/// In a frame turned a quarter turn, `margin: 0` fits the sheet on its side exactly: the box round
+/// the turned sheet is 1,000 × 1,500 m, which fills the 140 mm frame's height at 1.5 times the
+/// upright scale (the frame is wider than tall, so the turned sheet needs more room, not the same).
+#[test]
+fn a_series_in_a_quarter_turned_frame_fits_its_sheet_on_its_side() {
+    let mut s = atlas("EPSG:31984");
+    let upright = page_scale(&mut s, 0.0, 0);
+    for bearing in [90, -90] {
+        s.run("layout.update", &json!({"layout": "L", "element": 1, "bearing": bearing})).unwrap();
+        let turned = page_scale(&mut s, 0.0, 0);
+        assert!((turned / upright - 1.5).abs() < 1e-9, "{bearing}°: 1:{turned} turned, 1:{upright} upright");
+    }
+}

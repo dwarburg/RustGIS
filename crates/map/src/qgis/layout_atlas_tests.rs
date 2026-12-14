@@ -228,7 +228,7 @@ fn an_atlas_map_turned_is_said() {
     let map = text.split("<LayoutItem").find(|i| i.contains(r#"atlasDriven="1""#)).unwrap();
     let (map, _) = map.split_once("</LayoutItem>").unwrap();
     assert!(map.contains(r#"mapRotation="0""#));
-    let note = "its print layouts' maps following an atlas with their view turned, each feature fitted by its box turned with the view (more room round it than in QGIS) (1)";
+    let note = "its print layouts' maps following an atlas with their view turned, each feature fitted by its box turned with the view (it may have more room round it than it needs) (1)";
     for (turn, said) in [("45", true), ("-30", true), ("-90", false), ("180", false), ("270", false), ("360", false)] {
         let turned = text.replacen(map, &map.replace(r#"mapRotation="0""#, &format!(r#"mapRotation="{turn}""#)), 1);
         assert_ne!(turned, text);

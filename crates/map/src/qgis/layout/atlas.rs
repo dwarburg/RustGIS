@@ -86,7 +86,7 @@ impl Counts {
             (self.past, "maps following an atlas past the first on their page, at their own extent"),
             (
                 self.turned,
-                "maps following an atlas with their view turned, each feature fitted by its box turned with the view (more room round it than in QGIS)",
+                "maps following an atlas with their view turned, each feature fitted by its box turned with the view (it may have more room round it than it needs)",
             ),
             (self.texts, "texts printing an atlas's page on a page without a map following it, kept as written"),
             (self.unshown, ATLAS_TEXTS_LEFT),
@@ -190,8 +190,9 @@ pub(super) fn drive(item: Node, element: u32, target: &mut ProjectLayout, tally:
     let read = settings.and_then(|s| num(s, "margin")).filter(|m| m.is_finite());
     let (margin, brought) = series_margin(read.unwrap_or(0.1));
     c.margins += usize::from(brought || (given && read.is_none()));
-    // A series fits the feature's box, turned with the view (#4496): by quarter turns it fits the
-    // feature alike, otherwise with more room round it.
+    // A series fits the feature's box, turned with the view (#4496). Turned by quarter turns, that
+    // box is the box round the turned feature, so it fits it exactly; otherwise, unless the feature
+    // is its box (a rectangle lined up with the map), with more room than it needs.
     let turn = crate::layout::rotation(num(item, "mapRotation").unwrap_or(0.0)).abs() % 90.0;
     c.turned += usize::from(turn > 1e-9 && (turn - 90.0).abs() > 1e-9);
     c.clipped += usize::from(child(item, "atlasClippingSettings").is_some_and(|s| s.attribute("enabled") == Some("1")));
