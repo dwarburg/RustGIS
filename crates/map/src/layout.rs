@@ -585,9 +585,15 @@ pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, m
         .features
         .geometry(row)
         .zip(flat.held(layer.dataset.coord_crs()).ok())
-        .map(|(g, held)| held.geometry(g))
-        .filter(|(_, lost)| !lost)
-        .map(|(g, _)| g.extent())
+        .and_then(|(g, held)| {
+            // On a map in the layer's own system the feature is drawn as it is: its box, with no
+            // copy of it.
+            if held.is_identity() {
+                return Some(g.extent());
+            }
+            let (drawn, lost) = held.geometry(g);
+            (!lost).then(|| drawn.extent())
+        })
         .filter(finite);
     drawn.unwrap_or_else(|| flat.extent(&lonlat)).padded(margin, 0.0)
 }

@@ -1558,13 +1558,13 @@ first page; the displayed `{page}` starts at 1.
 The frame fits each feature's extent anew, so its scale varies by page. `margin` is a fraction
 of the feature's extent on the map added on **each side**: `0.1` (the default) adds 10% of its
 width on the left and right, and 10% of its height above and below, however small the feature,
-and `0` fits the feature to the frame, touching it on its longer side; in a frame turned to a
+and `0` fits the feature to the frame, touching two opposite sides of it; in a frame turned to a
 bearing, it fits the feature's box as the frame turns it, so no corner is cut (a feature that isn't
-a rectangle lined up with the map may get more room than it needs). On a map in the index
-layer's own coordinate system, an index of sheets shaped and sized for the frame at a fixed scale
-therefore prints at that scale with `"margin": 0` (a frame's scale is measured on the ground, so it can differ from the
-sheets' by the projection's scale factor, a few parts in ten thousand in a UTM zone). A lone
-point, which has no size to take a margin of, shows 0.01° around it. Bind a
+a rectangle lined up with the map may get more room than it needs). On a map in the index layer's
+own coordinate system, an index of sheets shaped and sized for the frame at a fixed scale therefore
+prints at that scale with `"margin": 0`, to the projection's scale factor: a frame's scale is
+measured on the ground, so it can differ from the sheets' by a few parts in ten thousand in a UTM
+zone. A lone point, which has no size to take a margin of, shows 0.01° around it. Bind a
 scale bar to the series frame; `{scale}` text uses the layout's first
 map frame, so keep the series on that frame when using it. A feature without geometry or with
 an empty extent leaves the frame at the preceding view.
