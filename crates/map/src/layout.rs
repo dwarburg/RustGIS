@@ -568,35 +568,50 @@ pub fn series_extent(e: &rustgis_geom::Extent, margin: f64) -> rustgis_geom::Ext
 /// ([`crate::projection::Flat::held`]), with `margin` of its width and height on each side, so a
 /// margin of 0 fits the feature edge to edge. Of a feature partly past what the map's projection
 /// shows (beyond an orthographic map's horizon), the part it shows; of one with places that
-/// can't be given in longitude/latitude, or none the map shows, its longitude/latitude box drawn
-/// on the map. A lone point, which has no size to take a margin of, gets 0.01° round it
-/// ([`series_extent`]). Empty for a feature without geometry.
+/// can't be given in longitude/latitude, or none the map shows, the box round its places in
+/// longitude/latitude drawn on the map. A lone point, which has no size to take a margin of, gets
+/// 0.01° round it ([`series_extent`]). Empty for a feature without geometry, or none the map can
+/// place.
+///
+/// A page step runs on the UI thread (`layout.seriesPage`), so what converts places here is
+/// bounded. It reads the feature's places in the layer's own system without converting them, to
+/// take their box and count them, as drawing the page reads them. On a map in another system it
+/// converts them only up to [`SERIES_DRAWN_MAX_VERTICES`]. A larger feature is fitted by the box
+/// round it in its own system, converted as a box to longitude/latitude and drawn on the map: more
+/// room round it than its places need, the more so for a diagonal or curved feature.
 pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, margin: f64) -> rustgis_geom::Extent {
-    let lonlat = layer.rows_extent([row]);
-    if lonlat.is_empty() {
+    let Some(g) = layer.dataset.features.geometry(row) else { return rustgis_geom::Extent::EMPTY };
+    // The box round it in the layer's own system: no place converted.
+    let own = g.extent();
+    if own.is_empty() {
         return rustgis_geom::Extent::EMPTY;
     }
-    if lonlat.width() <= 0.0 && lonlat.height() <= 0.0 {
-        return flat.extent(&series_extent(&lonlat, margin));
-    }
     let finite = |e: &rustgis_geom::Extent| !e.is_empty() && [e.min_x, e.min_y, e.max_x, e.max_y].iter().all(|v| v.is_finite());
-    let drawn = layer
-        .dataset
-        .features
-        .geometry(row)
-        .zip(flat.held(layer.dataset.coord_crs()).ok())
-        .and_then(|(g, held)| {
-            // On a map in the layer's own system the feature is drawn as it is: its box, with no
-            // copy of it.
-            if held.is_identity() {
-                return Some(g.extent());
-            }
-            let (drawn, lost) = held.geometry(g);
-            (!lost).then(|| drawn.extent())
-        })
-        .filter(finite);
-    drawn.unwrap_or_else(|| flat.extent(&lonlat)).padded(margin, 0.0)
+    let held = flat.held(layer.dataset.coord_crs()).ok();
+    // On a map in the layer's own system the feature is drawn as it is: its box.
+    if held.as_ref().is_some_and(|h| h.is_identity()) && finite(&own) {
+        return if own.width() <= 0.0 && own.height() <= 0.0 {
+            flat.extent(&series_extent(&layer.dataset.extent_to_lonlat(&own), margin))
+        } else {
+            own.padded(margin, 0.0)
+        };
+    }
+    let few = g.coord_count() <= SERIES_DRAWN_MAX_VERTICES;
+    // Its places in longitude/latitude, converted one by one while there are few; past that, the
+    // box round them in its own system converted as a box.
+    let lonlat = || {
+        if few { layer.dataset.lonlat_extent_of(std::iter::once(g)) } else { layer.dataset.extent_to_lonlat(&own) }
+    };
+    if own.width() <= 0.0 && own.height() <= 0.0 {
+        return flat.extent(&series_extent(&lonlat(), margin));
+    }
+    let drawn = held.filter(|_| few).map(|held| held.geometry(g)).filter(|(_, lost)| !lost).map(|(drawn, _)| drawn.extent()).filter(finite);
+    drawn.unwrap_or_else(|| flat.extent(&lonlat())).padded(margin, 0.0)
 }
+
+/// The most places of a page's feature [`series_plane`] converts onto a map in another system to
+/// fit it as drawn, on the UI thread. Past it, the box round the feature, converted as a box.
+pub const SERIES_DRAWN_MAX_VERTICES: usize = 20_000;
 
 /// The index layer currently cannot resolve map series rows.
 #[derive(Clone, Debug)]

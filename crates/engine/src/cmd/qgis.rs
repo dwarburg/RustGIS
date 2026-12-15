@@ -1867,8 +1867,8 @@ fn land_series(
     // geometry leaves the frame where it is). A series whose frame is gone is removed by the
     // layout's clamp, said there.
     if let Some(e) = layout.element_mut(read.frame) {
-        let extent = shown.rows_extent([0]);
-        let fit = (!extent.is_empty())
+        let placeable = shown.dataset.features.geometry(0).is_some_and(|g| !g.extent().is_empty());
+        let fit = placeable
             .then(|| {
                 let bearing = match &e.kind {
                     ElementKind::MapFrame { bearing, .. } => *bearing,

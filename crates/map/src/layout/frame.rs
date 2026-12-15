@@ -175,7 +175,7 @@ pub fn fit_scale_plane(map: &Map, ext: &rustgis_geom::Extent, w_mm: f64, h_mm: f
     fit_plane(map, ext, (w_mm, h_mm), FIT_MARGIN)
 }
 
-/// [`fit_scale_plane`] without its spare: the rectangle touches the frame on its longer side. For
+/// [`fit_scale_plane`] without its spare: the rectangle touches the frame on two opposite sides. For
 /// a map series, whose own margin says how much room to leave round its page (#4496). In a frame
 /// turned to `bearing` (degrees) it fits the rectangle as the frame turns it, the upright box
 /// round that, so no corner is cut. A frame's pitch and shape aren't taken into account, as in

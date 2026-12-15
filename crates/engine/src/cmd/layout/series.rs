@@ -67,6 +67,10 @@ pub(in crate::cmd::layout) fn series_layer(
     Ok(layout.series_index(&s.project.maps)?)
 }
 
+/// Steps a layout's map series to a page, fitting its frame to the page's feature. It runs on the
+/// UI thread: a step reads one feature's places in its own system, as drawing the page does, and
+/// converts them to the map only up to a bound (`rustgis_map::layout::series_plane`). An export of
+/// every page runs off the UI thread but steps its pages here too, so each prints as it shows.
 pub(in crate::cmd::layout) fn series_page(s: &mut Session, p: &Value) -> CmdResult {
     let li = index(s, p)?;
     let (layer, field) = series_layer(s, li)?.ok_or("the layout has no map series")?;
@@ -87,13 +91,15 @@ pub(in crate::cmd::layout) fn series_page(s: &mut Session, p: &Value) -> CmdResu
     // The page's feature as the frame's map draws it, with the series margin, fitted edge to edge
     // (#4496). A feature without geometry (common in CSV and GeoJSON) leaves the frame where it was.
     let name = if page < n { rustgis_map::layout::series_page_name(layer, field, page) } else { String::new() };
-    let placed = if layer.rows_extent([page]).is_empty() {
+    // A feature the map can't place either (none of it converts, or it's all past the map's
+    // horizon) leaves the frame where it was too.
+    let el = l.element(sr.frame).ok_or("no such frame")?;
+    let ElementKind::MapFrame { bearing, .. } = &el.kind else { return Err("no such frame".into()) };
+    let m = frame_map(s, l, sr.frame)?;
+    let plane = rustgis_map::layout::series_plane(layer, &m.flat(), page, sr.margin);
+    let placed = if plane.is_empty() {
         None
     } else {
-        let el = l.element(sr.frame).ok_or("no such frame")?;
-        let ElementKind::MapFrame { bearing, .. } = &el.kind else { return Err("no such frame".into()) };
-        let m = frame_map(s, l, sr.frame)?;
-        let plane = rustgis_map::layout::series_plane(layer, &m.flat(), page, sr.margin);
         Some(rustgis_map::layout::fit_scale_plane_exact(m, &plane, (el.w, el.h), *bearing).ok_or("nothing to zoom to")?)
     };
     if let Some((c, sc)) = placed

@@ -8,6 +8,11 @@ use serde_json::json;
 /// Three 1,500 × 1,000 m sheets in UTM zone 24S (EPSG:31984), 3 km apart, as in the issue, on a
 /// map in `projection`, and a layout with a 210 × 140 mm frame: a sheet fills it at 1:7,143.
 fn atlas(projection: &str) -> Session {
+    atlas_with(projection, None)
+}
+
+/// [`atlas`] with `extra`, a fourth sheet named "Extra", after the three.
+fn atlas_with(projection: &str, extra: Option<Geometry>) -> Session {
     let mut s = Session::new(Project::default());
     s.run("map.projection", &json!({"type": projection})).unwrap();
     let mut index = Dataset::new("Sheets", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
@@ -26,6 +31,9 @@ fn atlas(projection: &str) -> Session {
             ]]])),
             vec![Cell::Text(format!("Sheet {}", k + 1))],
         );
+    }
+    if let Some(extra) = extra {
+        index.push(Some(extra), vec![Cell::Text("Extra".into())]);
     }
     s.map_mut().add_dataset(index);
     let map = s.map().name.clone();
@@ -109,4 +117,65 @@ fn a_series_in_a_quarter_turned_frame_fits_its_sheet_on_its_side() {
         let turned = page_scale(&mut s, 0.0, 0);
         assert!((turned / upright - 1.5).abs() < 1e-9, "{bearing}°: 1:{turned} turned, 1:{upright} upright");
     }
+}
+
+/// A sheet whose outline has `places` points, its edges divided evenly: the same 1,500 × 1,000 m
+/// rectangle as the others, at the first sheet's place.
+fn dense_sheet(places: usize) -> Geometry {
+    let (x, y, w, h) = (360_000.0, 7_750_000.0, 1_500.0, 1_000.0);
+    let side = (places.saturating_sub(1) / 4).max(1);
+    let mut ring = Vec::with_capacity(4 * side + 1);
+    for (from, to) in [((x, y), (x + w, y)), ((x + w, y), (x + w, y + h)), ((x + w, y + h), (x, y + h)), ((x, y + h), (x, y))] {
+        for i in 0..side {
+            let t = i as f64 / side as f64;
+            ring.push(Coord::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+        }
+    }
+    ring.push(Coord::new(x, y));
+    Geometry::Polygon(vec![vec![ring]])
+}
+
+/// On a map in another system a page's feature is reprojected to fit it as drawn only up to
+/// `SERIES_DRAWN_MAX_VERTICES` places, as a page step runs on the UI thread: one at the limit fits
+/// the sheet as drawn, one past it the box round it converted as a box and drawn, a little looser
+/// (for a sheet lined up with its own grid, that box is the sheet's longitude/latitude box).
+#[test]
+fn a_series_page_reprojects_a_feature_only_up_to_a_bound() {
+    let limit = rustgis_map::layout::SERIES_DRAWN_MAX_VERTICES;
+    for (places, drawn) in [(limit, true), (limit + 8, false)] {
+        let sheet = dense_sheet(places);
+        assert!(sheet.coord_count() <= places && sheet.coord_count() + 4 > places, "{}", sheet.coord_count());
+        let mut s = atlas_with("EPSG:31983", Some(sheet));
+        let row = 3;
+        let fitted = page_scale(&mut s, 0.0, row);
+        let boxed = box_scale(&s, row);
+        let sparse = page_scale(&mut s, 0.0, 0);
+        if drawn {
+            assert!(
+                (fitted / sparse - 1.0).abs() < 1e-9 && fitted < boxed * (1.0 - 1e-5),
+                "{places}: 1:{fitted}, 1:{sparse} sparse, 1:{boxed} boxed"
+            );
+        } else {
+            assert!((fitted / boxed - 1.0).abs() < 1e-9, "{places}: 1:{fitted}, the box's 1:{boxed}");
+        }
+    }
+}
+
+/// A page whose feature the map can't place (sheets at 20° S on a north polar map, which shows
+/// only the north) leaves the frame where it was and still steps to the page, so stepping and an
+/// export of every page go past it, as one without geometry does.
+#[test]
+fn a_series_page_the_map_cant_place_leaves_the_frame() {
+    let mut s = atlas("EPSG:3413");
+    let frame = || 1u32;
+    let shown = |s: &Session| match &s.project.layouts[0].element(frame()).unwrap().kind {
+        rustgis_map::layout::ElementKind::MapFrame { center, scale, .. } => (*center, *scale),
+        other => panic!("not a map frame: {other:?}"),
+    };
+    let before = shown(&s);
+    s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+    let step = s.run("layout.seriesPage", &json!({"layout": "L", "page": "next"})).unwrap();
+    assert_eq!(step["page"], json!(1));
+    let after = shown(&s);
+    assert!(after.0.x == before.0.x && after.0.y == before.0.y && after.1 == before.1, "{before:?} then {after:?}");
 }
