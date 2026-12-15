@@ -228,7 +228,8 @@ file, network and tool-specific failures are not yet coded.
 `ask` gives the [AI Assistant](user-guide/assistant.md) one request. It loads data like `run`,
 then the model answers and acts on the project through commands; `--save` keeps the result. Its path
 is checked before the model is asked, as `mcp` checks it: a new `.rgis` file, or
-a project `--project` or `--data` opened:
+the project the inputs leave open (the last `--data` project, else `--project`; checked once they
+have opened):
 
 ```sh
 export ANTHROPIC_API_KEY=…            # or OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, …
@@ -282,7 +283,8 @@ what held the call back and what lets it run (such as `"qgisStyle": false` for A
 See [What the agent may do](mcp.md#what-the-agent-may-do). It can start a new project or load the
 sample in its own session at any level. Use `--save <path>` to save the project when the client
 disconnects or stops the server (SIGTERM or SIGINT on Unix, Ctrl+C on Windows). A session started empty without input options saves only after a project change.
-The path must be a new `.rgis` file, or a project `--project` or `--data` opened.
+The path must be a new `.rgis` file, or the project the inputs leave open (the last `--data`
+project, else `--project`): a project an input after it replaced isn't saved over.
 
 To use the already-open desktop project instead, enable its MCP Relay and register
 `rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project`, `--data` or `--save`.

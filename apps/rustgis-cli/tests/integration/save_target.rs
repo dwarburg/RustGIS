@@ -52,7 +52,7 @@ fn ask_refuses_a_save_path_before_the_assistant() {
     let original = std::fs::read(dir.0.join("existing.rgis")).unwrap();
     std::fs::create_dir_all(dir.0.join("out")).unwrap();
     for (save, said) in [
-        ("existing.rgis", "ask --save existing.rgis: that file exists and the session didn't open it"),
+        ("existing.rgis", "ask --save existing.rgis: that file exists and isn't the project the session holds"),
         ("out/", "ask --save out/: name the project file"),
         ("missing/x.rgis", "ask --save missing/x.rgis: the folder "),
     ] {
@@ -64,6 +64,14 @@ fn ask_refuses_a_save_path_before_the_assistant() {
     }
     assert_eq!(std::fs::read(dir.0.join("existing.rgis")).unwrap(), original);
     assert!(!dir.0.join("out.rgis").exists());
+    // An input that opens no project leaves nothing to save over, so the refusal still comes
+    // before it is read: a missing data file would fail to load first otherwise.
+    let out = command(&dir, &["ask", "--data", "missing.geojson", "--provider", "ollama", "--save", "existing.rgis", "Zoom to Tokyo"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("ask --save existing.rgis: that file exists"), "{err}");
 }
 
 /// A call that asks no model says its own message first, and still saves over no file it
@@ -82,8 +90,8 @@ fn ask_without_a_request_says_so_and_saves_over_nothing() {
     assert_eq!(std::fs::read(dir.0.join("existing.rgis")).unwrap(), original);
 }
 
-/// A project opened with `--data` is the session's, so its own file may be saved over, by `ask`
-/// and by `mcp`. (`ask` with no request reaches its save without asking a model.)
+/// The project the inputs leave open, by `--data` too, may be saved over, by `ask` and by `mcp`;
+/// one a later input replaced may not. (`ask` with no request reaches its save without asking a model.)
 #[test]
 fn the_project_data_opened_may_be_saved_over() {
     let dir = TempDir::new("save-data-project");
@@ -97,15 +105,43 @@ fn the_project_data_opened_may_be_saved_over() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("that file exists"), "{err}");
-    // Each project the inputs open counts, not only the last.
-    std::fs::copy(dir.0.join("atlas.rgis"), dir.0.join("other.rgis")).unwrap();
-    let out = command(&dir, &["mcp", "--project", "atlas.rgis", "--data", "other.rgis", "--save", "atlas.rgis"])
+    // The file is compared with the project the session holds once the inputs are open, so a
+    // `--data` value with spaces round it, which opens as a project after another, counts.
+    std::fs::copy(dir.0.join("atlas.rgis"), dir.0.join("first.rgis")).unwrap();
+    let out = command(&dir, &["mcp", "--project", "first.rgis", "--data", " atlas.rgis ", "--save", "atlas.rgis"])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("that file exists"), "{err}");
+    // Only the project the session holds, the last opened: a project replaced by a later one
+    // isn't saved over with that one's content.
+    std::fs::copy(dir.0.join("atlas.rgis"), dir.0.join("other.rgis")).unwrap();
+    let original = std::fs::read(dir.0.join("atlas.rgis")).unwrap();
+    for args in [
+        &["mcp", "--project", "atlas.rgis", "--data", "other.rgis", "--save", "atlas.rgis"][..],
+        &["mcp", "--data", "atlas.rgis", "--data", "other.rgis", "--save", "atlas.rgis"],
+    ] {
+        let out = command(&dir, args).stdin(std::process::Stdio::null()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("mcp --save atlas.rgis: that file exists and isn't the project the session holds"), "{args:?}: {err}");
+    }
+    assert_eq!(std::fs::read(dir.0.join("atlas.rgis")).unwrap(), original);
+    // `--project` opens first wherever it is given, so here too `--data` is the one left open.
+    let out = command(&dir, &["mcp", "--data", "other.rgis", "--project", "atlas.rgis", "--save", "atlas.rgis"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(dir.0.join("atlas.rgis")).unwrap(), original);
+    // The last one opened may be saved over.
+    let out = command(&dir, &["mcp", "--project", "atlas.rgis", "--data", "other.rgis", "--save", "other.rgis"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// The early check says what the save would: a package is written by Package Project.
@@ -129,4 +165,15 @@ fn the_save_check_comes_before_the_worldview_download() {
     assert!(err.contains("run --save missing/x.rgis: the folder "), "{err}");
     let cached = std::fs::read_dir(dir.0.join("cache")).map(|d| d.count()).unwrap_or(0);
     assert_eq!(cached, 0, "{err}");
+}
+
+/// A usage error keeps its exit code 2 when `--save` is bad too: the options are checked first.
+#[test]
+fn a_usage_error_is_said_before_the_save_check() {
+    let dir = TempDir::new("save-after-usage");
+    let out = command(&dir, &["run", "--threads", "0", "--save", "missing/x.rgis"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("--threads 0: expected a whole number"), "{err}");
+    assert!(!err.contains("--save"), "{err}");
 }

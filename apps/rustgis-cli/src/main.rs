@@ -269,11 +269,26 @@ fn is_project(path: &str) -> bool {
     rustgis_engine::project::opens_as_project(path)
 }
 
-/// The projects the inputs open: `--project`, and each `--data` that is a project
-/// ([`open_inputs`]). Any of them may be saved over.
-fn opened_projects(args: &[String]) -> Vec<&str> {
-    let data = args.iter().zip(args.iter().skip(1)).filter(|(a, p)| *a == "--data" && is_project(p)).map(|(_, p)| p.as_str());
-    opt(args, "--project").into_iter().chain(data).collect()
+/// Whether an input (`--project`, `--data`) may open a project, which `ask` and `mcp` may then
+/// save over: which one the session holds is known only once they are open ([`inputs_save_check`]).
+/// Read trimmed, as [`load`] may read it, so a project is never missed; other inputs open none.
+fn opens_inputs(args: &[String]) -> bool {
+    args.iter().zip(args.iter().skip(1)).any(|(a, p)| (a == "--project" || a == "--data") && is_project(p.trim()))
+}
+
+/// The project file the session holds, the only existing file `ask` and `mcp` save over.
+fn held_project(s: &Session) -> Option<String> {
+    s.path.as_ref().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// `sub`'s check of an existing `--save` file once the inputs are open, before the agent's work:
+/// the save may write over the project the session holds, and no other file. The rest of the
+/// path was checked before the inputs opened ([`early_save_check`]).
+fn inputs_save_check(s: &Session, sub: &str, args: &[String]) -> Result<(), String> {
+    match save_arg(args) {
+        Some(path) if opens_inputs(args) => save_target(sub, path, held_project(s).as_deref().as_slice(), false),
+        _ => Ok(()),
+    }
 }
 
 /// Whether `ask` is given an option that asks no model: listing models, signing in or out, or
@@ -293,17 +308,19 @@ fn save_arg(args: &[String]) -> Option<&str> {
     opt(args, "--save").map(str::trim)
 }
 
-/// Refuses a `--save` path that can't be saved to before anything is read, downloaded or run
-/// (#4603), though after the other options' checks: `run`'s commands, `ask`'s model and `mcp`'s agent would otherwise work for nothing.
-/// `run` saves over an existing file, as a script rerun with the same `--save` does; `ask` and
-/// `mcp`, an agent's session, over none but a project the inputs opened. An `ask` call that asks
+/// Refuses a `--save` path that can't be saved to before the inputs open, the worldview download
+/// and the work (#4603), after the other options' checks and the plugins' loading: `run`'s
+/// commands, `ask`'s model and `mcp`'s agent would otherwise work for nothing. `run` saves over an
+/// existing file, as a script rerun with the same `--save` does; `ask` and `mcp`, an agent's
+/// session, over no existing file, or, with inputs, none but the project they leave open, checked
+/// once they are open ([`inputs_save_check`]). An `ask` call that asks
 /// no model is checked just before its save, after its own message; `mcp --attach` saves nothing.
 fn early_save_check(cmd: &str, args: &[String]) -> Result<(), String> {
     let Some(path) = save_arg(args) else { return Ok(()) };
     match cmd {
-        "run" => save_target("run", path, &opened_projects(args), true),
-        "ask" if ask_asks_model(args) => save_target("ask", path, &opened_projects(args), false),
-        "mcp" if !args.iter().any(|a| a == "--attach") => save_target("mcp", path, &opened_projects(args), false),
+        "run" => save_target("run", path, &[], true),
+        "ask" if ask_asks_model(args) => save_target("ask", path, &[], opens_inputs(args)),
+        "mcp" if !args.iter().any(|a| a == "--attach") => save_target("mcp", path, &[], opens_inputs(args)),
         _ => Ok(()),
     }
 }
@@ -1184,7 +1201,8 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
 /// Refuses `sub`'s `--save` path before the session starts, rather than after the commands or the
 /// agent's work (#4603): one that names a folder rather than a file (#4045), one that isn't a
 /// project file, one in a folder that doesn't exist, and, unless `overwrite`, an existing file
-/// other than a project the inputs opened (`--project`, `--data`), which the save would overwrite.
+/// other than `opened`, the project the session holds, which the save would overwrite (`overwrite`
+/// also when that is checked once the inputs are open, [`inputs_save_check`]).
 fn save_target(sub: &str, path: &str, opened: &[&str], overwrite: bool) -> Result<(), String> {
     // A folder (`.`, `..`, `out/`, `out/.`, `~`) names no file. Its last part is read as typed,
     // since `Path` drops a trailing `.`; `out/~` is a file named `~`.
@@ -1205,7 +1223,7 @@ fn save_target(sub: &str, path: &str, opened: &[&str], overwrite: bool) -> Resul
     let (path_given, opened) = (path, opened.iter().map(|o| in_shell(o)).collect::<Vec<_>>());
     let full = in_shell(path_given);
     let given = std::path::Path::new(&full);
-    let folder = |folder: &std::path::Path| {
+    let folder_refusal = |folder: &std::path::Path| {
         format!(
             "{sub} --save {path}: {} is a folder; name the project file to save to, such as {}",
             folder.display(),
@@ -1214,13 +1232,13 @@ fn save_target(sub: &str, path: &str, opened: &[&str], overwrite: bool) -> Resul
     };
     // A folder named as it is: `out`, not `out.rgis` beside it.
     if given.is_dir() {
-        return Err(folder(given));
+        return Err(folder_refusal(given));
     }
     // The file `project.saveAs` writes, refused with its message when it is another kind of file.
     let target = rustgis_engine::cmd::project::project_path(given.to_path_buf()).map_err(|e| format!("{sub} --save {path}: {e}"))?;
     // A folder named like a project file (`folder.rgis`), which the save can't write over.
     if target.is_dir() {
-        return Err(folder(&target));
+        return Err(folder_refusal(&target));
     }
     // Said now, not once the session's work is done and the save fails.
     if let Some(folder) = target.parent().filter(|f| !f.as_os_str().is_empty())
@@ -1235,7 +1253,7 @@ fn save_target(sub: &str, path: &str, opened: &[&str], overwrite: bool) -> Resul
     let path = path_given;
     if !overwrite && target.exists() && !opened.iter().any(|o| same(std::path::Path::new(o), &target)) {
         return Err(format!(
-            "{sub} --save {path}: that file exists and the session didn't open it; name a new file, or open it with --project to save over it"
+            "{sub} --save {path}: that file exists and isn't the project the session holds; name a new file, or open it as the project to save over it (the last --data project, or --project when no --data is one)"
         ));
     }
     Ok(())
@@ -1377,7 +1395,24 @@ fn cli() -> ExitCode {
             || (ask_request(&args).is_none()
                 && (args.iter().any(|a| a == "--account")
                     || !args.iter().any(|a| ["--sample", "--project", "--data", "--save"].contains(&a.as_str())))));
-    // After the options' own checks, before the download and the work.
+    // `--threads N` (or `--threads=N`): the most threads one piece of work uses (#1562), as
+    // `gp.threads` sets it.
+    let joined = args.iter().find_map(|a| a.strip_prefix("--threads="));
+    if joined.is_some() || args.iter().any(|a| a == "--threads") {
+        let t = joined.or_else(|| opt(&args, "--threads")).unwrap_or("");
+        // `mcp --attach` runs the calls in the open app, whose own setting holds.
+        if cmd == "mcp" && args.iter().any(|a| a == "--attach") {
+            eprintln!("rustgis-cli: --threads doesn't reach the open app; set it there (Settings › Performance › Threads)");
+            return ExitCode::from(2);
+        }
+        let n = t.trim().parse::<usize>().ok();
+        if n.is_none_or(|n| rustgis_engine::data::threads::set_max(Some(n)).is_err()) {
+            eprintln!("rustgis-cli: --threads {t}: expected a whole number from 1 to {}", rustgis_engine::data::threads::MOST);
+            return ExitCode::from(2);
+        }
+    }
+    // After the options' own checks, so a usage error keeps its exit code 2, and before the
+    // download and the work.
     if let Err(e) = early_save_check(cmd, &args) {
         eprintln!("rustgis-cli: {e}");
         return ExitCode::FAILURE;
@@ -1399,22 +1434,6 @@ fn cli() -> ExitCode {
         eprintln!("rustgis-cli: warning: {e}; the map shows the default borders");
     }
     rustgis_engine::sample::apply_view(worldview, detail);
-    // `--threads N` (or `--threads=N`): the most threads one piece of work uses (#1562), as
-    // `gp.threads` sets it.
-    let joined = args.iter().find_map(|a| a.strip_prefix("--threads="));
-    if joined.is_some() || args.iter().any(|a| a == "--threads") {
-        let t = joined.or_else(|| opt(&args, "--threads")).unwrap_or("");
-        // `mcp --attach` runs the calls in the open app, whose own setting holds.
-        if cmd == "mcp" && args.iter().any(|a| a == "--attach") {
-            eprintln!("rustgis-cli: --threads doesn't reach the open app; set it there (Settings › Performance › Threads)");
-            return ExitCode::from(2);
-        }
-        let n = t.trim().parse::<usize>().ok();
-        if n.is_none_or(|n| rustgis_engine::data::threads::set_max(Some(n)).is_err()) {
-            eprintln!("rustgis-cli: --threads {t}: expected a whole number from 1 to {}", rustgis_engine::data::threads::MOST);
-            return ExitCode::from(2);
-        }
-    }
     let mut s = Session::new(Project::default());
     // `--use-saved-secrets`: the desktop app's saved connections, and the passwords, keys and
     // ChatGPT sign-in it keeps in the system keychain. Without it, nothing reads the keychain.
@@ -1543,15 +1562,19 @@ fn cli() -> ExitCode {
             Ok(())
         }
         "ask" => {
-            // A call that asks a model was checked before anything ran ([`early_save_check`]);
-            // one that asks none is checked just before its save, after its own message.
+            // A call that asks a model was checked before anything ran ([`early_save_check`]),
+            // and over which file once its inputs are open; one that asks none is checked just
+            // before its save, after its own message.
             let save = save_arg(&args).filter(|_| !args.iter().any(|a| a == "--models"));
             open_inputs(&mut s, None, &args)?;
+            if ask_asks_model(&args) {
+                inputs_save_check(&s, "ask", &args)?;
+            }
             // What the assistant did is saved even when it couldn't finish.
             let asked = ask(&mut s, &args, saved.as_ref(), &Environment::process());
             if let Some(p) = save {
                 if !ask_asks_model(&args)
-                    && let Err(e) = save_target("ask", p, &opened_projects(&args), false)
+                    && let Err(e) = save_target("ask", p, held_project(&s).as_deref().as_slice(), false)
                 {
                     // Both said: the call's own message, and why nothing was saved.
                     if let Err(a) = asked {
@@ -1567,6 +1590,7 @@ fn cli() -> ExitCode {
         "mcp" => {
             if !args.iter().any(|a| a == "--attach") {
                 open_inputs(&mut s, None, &args)?;
+                inputs_save_check(&s, "mcp", &args)?;
             }
             mcp(&mut s, &args)
         }
