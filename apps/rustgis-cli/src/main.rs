@@ -269,6 +269,13 @@ fn is_project(path: &str) -> bool {
     rustgis_engine::project::opens_as_project(path)
 }
 
+/// The projects the inputs open: `--project`, and each `--data` that is a project
+/// ([`open_inputs`]). Any of them may be saved over.
+fn opened_projects(args: &[String]) -> Vec<&str> {
+    let data = args.iter().zip(args.iter().skip(1)).filter(|(a, p)| *a == "--data" && is_project(p)).map(|(_, p)| p.as_str());
+    opt(args, "--project").into_iter().chain(data).collect()
+}
+
 /// The options that take exactly one value. Left out: `--allow` (checked by [`Strict::from_args`],
 /// just before), `--attach` (its port is optional) and the `--threads=N` form, which has no separate
 /// value. `--threads`, `--image` ([`ask_pictures`]) and `mcp-register`'s `--client`, `--name` and
@@ -1078,7 +1085,7 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
         return Err("mcp --timeout sets how long calls wait for the open app; use it with --attach".into());
     }
     if let Some(path) = save {
-        save_target(path, opt(args, "--project"))?;
+        save_target("mcp", path, &opened_projects(args), false)?;
     }
     let mut server = rustgis_assistant::mcp::Server::new(allow_access);
     server.skills = rustgis_assistant::skills::installed();
@@ -1145,10 +1152,11 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     saved
 }
 
-/// Refuses a `--save` path before the session starts, rather than after the agent's work: one
-/// that names a folder rather than a file (#4045), one that isn't a project file, and an existing
-/// file other than the project the session opened (`--project`), which the save would overwrite.
-fn save_target(path: &str, opened: Option<&str>) -> Result<(), String> {
+/// Refuses `sub`'s `--save` path before the session starts, rather than after the commands or the
+/// agent's work (#4603): one that names a folder rather than a file (#4045), one that isn't a
+/// project file, one in a folder that doesn't exist, and, unless `overwrite`, an existing file
+/// other than a project the inputs opened (`--project`, `--data`), which the save would overwrite.
+fn save_target(sub: &str, path: &str, opened: &[&str], overwrite: bool) -> Result<(), String> {
     // A folder (`.`, `..`, `out/`, `out/.`, `~`) names no file. Its last part is read as typed,
     // since `Path` drops a trailing `.`; `out/~` is a file named `~`.
     let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
@@ -1162,31 +1170,39 @@ fn save_target(path: &str, opened: Option<&str>) -> Result<(), String> {
         } else {
             folder
         };
-        return Err(format!("mcp --save {path}: name the project file to save to, such as {folder}/session.rgis"));
+        return Err(format!("{sub} --save {path}: name the project file to save to, such as {folder}/session.rgis"));
     }
     // The file the save will write: `~` is the home folder (#3390).
-    let (path_given, opened) = (path, opened.map(in_shell));
+    let (path_given, opened) = (path, opened.iter().map(|o| in_shell(o)).collect::<Vec<_>>());
     let full = in_shell(path_given);
-    let target = std::path::Path::new(&full);
-    let target =
-        if target.extension().is_none() { target.with_extension(rustgis_engine::project::EXTENSION) } else { target.to_path_buf() };
+    let given = std::path::Path::new(&full);
+    let target = if given.extension().is_none() { given.with_extension(rustgis_engine::project::EXTENSION) } else { given.to_path_buf() };
+    // A folder, named as it is (`out`, not `out.rgis` beside it) or like a project file
+    // (`folder.rgis`), which the save can't write over.
+    if let Some(folder) = [given, target.as_path()].into_iter().find(|p| p.is_dir()) {
+        return Err(format!(
+            "{sub} --save {path}: {} is a folder; name the project file to save to, such as {}",
+            folder.display(),
+            folder.join("session.rgis").display()
+        ));
+    }
     if !rustgis_engine::project::is_project_file(&target.to_string_lossy()) {
-        return Err(format!("mcp --save {path}: a project saves to a .rgis file"));
+        return Err(format!("{sub} --save {path}: a project saves to a .rgis file"));
     }
     // Said now, not once the session's work is done and the save fails.
     if let Some(folder) = target.parent().filter(|f| !f.as_os_str().is_empty())
         && !folder.is_dir()
     {
         return Err(format!(
-            "mcp --save {path}: the folder {} doesn't exist; make it first, or name a file in a folder that does",
+            "{sub} --save {path}: the folder {} doesn't exist; make it first, or name a file in a folder that does",
             folder.display()
         ));
     }
     let same = |a: &std::path::Path, b: &std::path::Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
     let path = path_given;
-    if target.exists() && !opened.is_some_and(|o| same(std::path::Path::new(&o), &target)) {
+    if !overwrite && target.exists() && !opened.iter().any(|o| same(std::path::Path::new(o), &target)) {
         return Err(format!(
-            "mcp --save {path}: that file exists and the session didn't open it; name a new file, or open it with --project to save over it"
+            "{sub} --save {path}: that file exists and the session didn't open it; name a new file, or open it with --project to save over it"
         ));
     }
     Ok(())
@@ -1489,12 +1505,27 @@ fn cli() -> ExitCode {
             Ok(())
         }
         "ask" => {
+            // Checked before the assistant's work, which a bad path would waste (#4603); trimmed
+            // once, so the file checked is the file saved. An agent's session saves over no file
+            // it didn't open, as `mcp`. A call that asks no model (a sign-in or account option,
+            // or no request) is checked just before its save instead, after its own message.
+            let save = opt(&args, "--save").map(str::trim).filter(|_| !args.iter().any(|a| a == "--models"));
+            let asks_model = ask_request(&args).is_some()
+                && !args.iter().any(|a| ["--accounts", "--remove-account", "--logout", "--login"].contains(&a.as_str()));
+            if let Some(p) = save.filter(|_| asks_model) {
+                save_target("ask", p, &opened_projects(&args), false)?;
+            }
             open_inputs(&mut s, None, &args)?;
             // What the assistant did is saved even when it couldn't finish.
             let asked = ask(&mut s, &args, saved.as_ref(), &Environment::process());
-            if let Some(p) = opt(&args, "--save")
-                && !args.iter().any(|a| a == "--models")
-            {
+            if let Some(p) = save {
+                if !asks_model && let Err(e) = save_target("ask", p, &opened_projects(&args), false) {
+                    // Both said: the call's own message, and why nothing was saved.
+                    if let Err(a) = asked {
+                        eprintln!("rustgis-cli: {a}");
+                    }
+                    return Err(e);
+                }
                 let path = typed(&s, p);
                 run(&mut s, "project.saveAs", json!({"path": path}))?;
             }
@@ -1514,6 +1545,12 @@ fn cli() -> ExitCode {
             s.long_runs = Some(progress);
             s.stoppable = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
             let strict = strict.as_ref();
+            // Checked before any command runs or writes a file (#4603). A script reruns with the
+            // same `--save`, so an existing file is saved over.
+            let save = opt(&args, "--save").map(str::trim);
+            if let Some(p) = save {
+                save_target("run", p, &opened_projects(&args), true)?;
+            }
             open_inputs(&mut s, strict, &args)?;
             for (a, c) in args.iter().zip(args.iter().skip(1)) {
                 if a == "--cmd" {
@@ -1535,7 +1572,7 @@ fn cli() -> ExitCode {
                     }
                 }
             }
-            if let Some(p) = opt(&args, "--save") {
+            if let Some(p) = save {
                 let path = typed(&s, p);
                 run_strict(&mut s, strict, "project.saveAs", json!({"path": path}))?;
             }
