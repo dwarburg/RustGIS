@@ -276,6 +276,38 @@ fn opened_projects(args: &[String]) -> Vec<&str> {
     opt(args, "--project").into_iter().chain(data).collect()
 }
 
+/// Whether `ask` is given an option that asks no model: listing models, signing in or out, or
+/// managing accounts. [`ask`] returns after doing what it asks.
+fn ask_setup_option(args: &[String]) -> bool {
+    args.iter().any(|a| ["--models", "--login", "--logout", "--accounts", "--remove-account"].contains(&a.as_str()))
+}
+
+/// Whether `ask` asks a model: it has a request and no [`ask_setup_option`].
+fn ask_asks_model(args: &[String]) -> bool {
+    ask_request(args).is_some() && !ask_setup_option(args)
+}
+
+/// The `--save` value, trimmed once so the file checked is the file saved (commands trim their
+/// paths too).
+fn save_arg(args: &[String]) -> Option<&str> {
+    opt(args, "--save").map(str::trim)
+}
+
+/// Refuses a `--save` path that can't be saved to before anything is read, downloaded or run
+/// (#4603), though after the other options' checks: `run`'s commands, `ask`'s model and `mcp`'s agent would otherwise work for nothing.
+/// `run` saves over an existing file, as a script rerun with the same `--save` does; `ask` and
+/// `mcp`, an agent's session, over none but a project the inputs opened. An `ask` call that asks
+/// no model is checked just before its save, after its own message; `mcp --attach` saves nothing.
+fn early_save_check(cmd: &str, args: &[String]) -> Result<(), String> {
+    let Some(path) = save_arg(args) else { return Ok(()) };
+    match cmd {
+        "run" => save_target("run", path, &opened_projects(args), true),
+        "ask" if ask_asks_model(args) => save_target("ask", path, &opened_projects(args), false),
+        "mcp" if !args.iter().any(|a| a == "--attach") => save_target("mcp", path, &opened_projects(args), false),
+        _ => Ok(()),
+    }
+}
+
 /// The options that take exactly one value. Left out: `--allow` (checked by [`Strict::from_args`],
 /// just before), `--attach` (its port is optional) and the `--threads=N` form, which has no separate
 /// value. `--threads`, `--image` ([`ask_pictures`]) and `mcp-register`'s `--client`, `--name` and
@@ -1054,8 +1086,8 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     use rustgis_assistant::AssistantAccess;
     let allow_access = args.iter().any(|a| a == "--yes");
     let level = opt(args, "--access");
-    // Trimmed once, so the file checked is the file saved.
-    let save = opt(args, "--save").map(str::trim);
+    // Checked before the session starts ([`early_save_check`]).
+    let save = save_arg(args);
     if allow_access && level.is_some() {
         return Err("mcp: choose either --yes or --access".into());
     }
@@ -1083,9 +1115,6 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     }
     if args.iter().any(|a| a == "--timeout") {
         return Err("mcp --timeout sets how long calls wait for the open app; use it with --attach".into());
-    }
-    if let Some(path) = save {
-        save_target("mcp", path, &opened_projects(args), false)?;
     }
     let mut server = rustgis_assistant::mcp::Server::new(allow_access);
     server.skills = rustgis_assistant::skills::installed();
@@ -1176,18 +1205,22 @@ fn save_target(sub: &str, path: &str, opened: &[&str], overwrite: bool) -> Resul
     let (path_given, opened) = (path, opened.iter().map(|o| in_shell(o)).collect::<Vec<_>>());
     let full = in_shell(path_given);
     let given = std::path::Path::new(&full);
-    let target = if given.extension().is_none() { given.with_extension(rustgis_engine::project::EXTENSION) } else { given.to_path_buf() };
-    // A folder, named as it is (`out`, not `out.rgis` beside it) or like a project file
-    // (`folder.rgis`), which the save can't write over.
-    if let Some(folder) = [given, target.as_path()].into_iter().find(|p| p.is_dir()) {
-        return Err(format!(
+    let folder = |folder: &std::path::Path| {
+        format!(
             "{sub} --save {path}: {} is a folder; name the project file to save to, such as {}",
             folder.display(),
             folder.join("session.rgis").display()
-        ));
+        )
+    };
+    // A folder named as it is: `out`, not `out.rgis` beside it.
+    if given.is_dir() {
+        return Err(folder(given));
     }
-    if !rustgis_engine::project::is_project_file(&target.to_string_lossy()) {
-        return Err(format!("{sub} --save {path}: a project saves to a .rgis file"));
+    // The file `project.saveAs` writes, refused with its message when it is another kind of file.
+    let target = rustgis_engine::cmd::project::project_path(given.to_path_buf()).map_err(|e| format!("{sub} --save {path}: {e}"))?;
+    // A folder named like a project file (`folder.rgis`), which the save can't write over.
+    if target.is_dir() {
+        return Err(folder(&target));
     }
     // Said now, not once the session's work is done and the save fails.
     if let Some(folder) = target.parent().filter(|f| !f.as_os_str().is_empty())
@@ -1339,11 +1372,16 @@ fn cli() -> ExitCode {
     // `mcp --attach` relays to the running app, which shows its own worldview; `ask`'s model,
     // sign-in and account options draw nothing.
     let ask_setup = cmd == "ask"
-        && (args.iter().any(|a| ["--models", "--login", "--logout", "--accounts", "--remove-account"].contains(&a.as_str()))
+        && (ask_setup_option(&args)
             // Without a request, nothing is drawn by `--account`, nor unless a project is read or saved.
             || (ask_request(&args).is_none()
                 && (args.iter().any(|a| a == "--account")
                     || !args.iter().any(|a| ["--sample", "--project", "--data", "--save"].contains(&a.as_str())))));
+    // After the options' own checks, before the download and the work.
+    if let Err(e) = early_save_check(cmd, &args) {
+        eprintln!("rustgis-cli: {e}");
+        return ExitCode::FAILURE;
+    }
     if matches!(cmd, "render" | "run" | "ask" | "mcp")
         && !attaching
         && !ask_setup
@@ -1505,21 +1543,16 @@ fn cli() -> ExitCode {
             Ok(())
         }
         "ask" => {
-            // Checked before the assistant's work, which a bad path would waste (#4603); trimmed
-            // once, so the file checked is the file saved. An agent's session saves over no file
-            // it didn't open, as `mcp`. A call that asks no model (a sign-in or account option,
-            // or no request) is checked just before its save instead, after its own message.
-            let save = opt(&args, "--save").map(str::trim).filter(|_| !args.iter().any(|a| a == "--models"));
-            let asks_model = ask_request(&args).is_some()
-                && !args.iter().any(|a| ["--accounts", "--remove-account", "--logout", "--login"].contains(&a.as_str()));
-            if let Some(p) = save.filter(|_| asks_model) {
-                save_target("ask", p, &opened_projects(&args), false)?;
-            }
+            // A call that asks a model was checked before anything ran ([`early_save_check`]);
+            // one that asks none is checked just before its save, after its own message.
+            let save = save_arg(&args).filter(|_| !args.iter().any(|a| a == "--models"));
             open_inputs(&mut s, None, &args)?;
             // What the assistant did is saved even when it couldn't finish.
             let asked = ask(&mut s, &args, saved.as_ref(), &Environment::process());
             if let Some(p) = save {
-                if !asks_model && let Err(e) = save_target("ask", p, &opened_projects(&args), false) {
+                if !ask_asks_model(&args)
+                    && let Err(e) = save_target("ask", p, &opened_projects(&args), false)
+                {
                     // Both said: the call's own message, and why nothing was saved.
                     if let Err(a) = asked {
                         eprintln!("rustgis-cli: {a}");
@@ -1545,12 +1578,8 @@ fn cli() -> ExitCode {
             s.long_runs = Some(progress);
             s.stoppable = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
             let strict = strict.as_ref();
-            // Checked before any command runs or writes a file (#4603). A script reruns with the
-            // same `--save`, so an existing file is saved over.
-            let save = opt(&args, "--save").map(str::trim);
-            if let Some(p) = save {
-                save_target("run", p, &opened_projects(&args), true)?;
-            }
+            // Checked before anything ran ([`early_save_check`]).
+            let save = save_arg(&args);
             open_inputs(&mut s, strict, &args)?;
             for (a, c) in args.iter().zip(args.iter().skip(1)) {
                 if a == "--cmd" {

@@ -107,3 +107,26 @@ fn the_project_data_opened_may_be_saved_over() {
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("that file exists"), "{err}");
 }
+
+/// The early check says what the save would: a package is written by Package Project.
+#[test]
+fn a_package_path_gets_the_save_command_message() {
+    let dir = TempDir::new("save-package-path");
+    let out = command(&dir, &["run", "--sample", "--cmd", EXPORT, "--save", "atlas.rgispkg"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("run --save atlas.rgispkg: a project saves to a .rgis file; Package Project (project.package)"), "{err}");
+    assert!(!dir.0.join("before.png").exists());
+}
+
+/// The check comes before the worldview download, so a bad `--save` waits on no network.
+#[test]
+fn the_save_check_comes_before_the_worldview_download() {
+    let dir = TempDir::new("save-before-download");
+    let out = command(&dir, &["run", "--worldview", "usa", "--save", "missing/x.rgis"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("run --save missing/x.rgis: the folder "), "{err}");
+    let cached = std::fs::read_dir(dir.0.join("cache")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(cached, 0, "{err}");
+}

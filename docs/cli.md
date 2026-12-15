@@ -227,7 +227,7 @@ file, network and tool-specific failures are not yet coded.
 
 `ask` gives the [AI Assistant](user-guide/assistant.md) one request. It loads data like `run`,
 then the model answers and acts on the project through commands; `--save` keeps the result. Its path
-is checked before the model is asked, as `mcp` checks it: a new `.rgis` file, or the project
+is checked before the model is asked, as `mcp` checks it: a new `.rgis` file, or
 a project `--project` or `--data` opened:
 
 ```sh
