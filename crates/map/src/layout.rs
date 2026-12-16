@@ -604,12 +604,25 @@ pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, m
     let lonlat = || {
         if few { layer.dataset.lonlat_extent_of(std::iter::once(g)) } else { layer.dataset.extent_to_lonlat(&own) }
     };
-    // A lone place (all of a feature's places at one point) converts exactly as a box.
+    // A lone place (all of a feature's places at one point) converts exactly as a box, where the
+    // map shows the place itself: its pad alone, past the map's edge, isn't it.
     if own.width() <= 0.0 && own.height() <= 0.0 {
-        return exact(flat.extent(&series_extent(&lonlat(), margin)));
+        let at = lonlat();
+        let shown = !at.is_empty() && flat.forward_checked(Coord::new(at.min_x, at.min_y)).is_some();
+        return exact(if shown { flat.extent(&series_extent(&at, margin)) } else { rustgis_geom::Extent::EMPTY });
     }
-    let drawn = held.filter(|_| few).map(|held| held.geometry(g)).filter(|(_, lost)| !lost).map(|(drawn, _)| drawn.extent()).filter(finite);
-    let extent = drawn.unwrap_or_else(|| flat.extent(&lonlat())).padded(margin, 0.0);
+    // As the map draws it, every place converted: the places it shows. None shown is nothing to
+    // fit (the frame stays, said by the caller), not the box round places it doesn't show.
+    if let Some(held) = held.filter(|_| few) {
+        let (drawn, lost) = held.geometry(g);
+        if !lost {
+            let e = drawn.extent();
+            return exact(if finite(&e) { e.padded(margin, 0.0) } else { rustgis_geom::Extent::EMPTY });
+        }
+    }
+    // Past the bound, a place that couldn't be converted, or a system the map can't hold: the box
+    // round its places, converted as a box.
+    let extent = flat.extent(&lonlat()).padded(margin, 0.0);
     SeriesPlane { boxed: !few && !extent.is_empty(), extent }
 }
 

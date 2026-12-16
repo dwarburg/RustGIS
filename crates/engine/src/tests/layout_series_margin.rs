@@ -288,3 +288,38 @@ fn a_series_of_an_emptied_index_refuses_to_step() {
     assert!(s.run("layout.seriesRefresh", &json!({"layout": "L"})).unwrap_err().contains("no features"));
     assert!(coded(&s, mark, LossCode::ChangedSeriesFrame).is_empty());
 }
+
+/// A series on a map of Europe (`europeEqualArea`, which shows -35° to 50° east and 25° to 75°
+/// north) over an index in longitude/latitude whose one page is `page`.
+fn europe_series(page: Geometry) -> Session {
+    let mut s = Session::new(Project::default());
+    s.run("map.projection", &json!({"type": "europeEqualArea"})).unwrap();
+    let mut index = Dataset::new("Sheets", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    index.push(Some(page), vec![Cell::Text("Page".into())]);
+    s.map_mut().add_dataset(index);
+    let map = s.map().name.clone();
+    s.run("layout.new", &json!({"name": "L", "page": "a4", "orientation": "landscape", "template": "blank"})).unwrap();
+    s.run("layout.addFrame", &json!({"layout": "L", "map": map, "x": 10, "y": 10, "w": 210, "h": 140})).unwrap();
+    s
+}
+
+/// Points the map doesn't show keep the frame, said, though the box round them crosses what it
+/// shows; a lone point past its edge too. Points it shows, in part or whole, are fitted, unsaid.
+#[test]
+fn a_series_page_of_places_the_map_doesnt_show_keeps_the_frame_said() {
+    let points = |c: &[(f64, f64)]| Geometry::MultiPoint(c.iter().map(|&(x, y)| Coord::new(x, y)).collect());
+    for (page, kept) in [
+        (points(&[(-40.0, 50.0), (60.0, 50.0)]), true),
+        (Geometry::Point(Coord::new(-40.0, 50.0)), true),
+        (points(&[(-40.0, 50.0), (10.0, 50.0)]), false),
+        (Geometry::Point(Coord::new(10.0, 50.0)), false),
+    ] {
+        let mut s = europe_series(page.clone());
+        let before = page_frame(&s);
+        let mark = s.notice_mark();
+        s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+        let said = coded(&s, mark, LossCode::ChangedSeriesFrame);
+        assert_eq!(said.len(), usize::from(kept), "{page:?}: {said:?}");
+        assert_eq!(page_frame(&s) == before, kept, "{page:?}");
+    }
+}
