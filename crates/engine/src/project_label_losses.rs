@@ -227,6 +227,42 @@ impl<'de> Visitor<'de> for ExpressionValue {
     }
 }
 
+/// A label class as written: an object, read as [`Class`], or a positional list, of which only
+/// its name (first) is read. The reader takes a list in `LabelClass`'s own field order (name,
+/// visible, where, field, size, ...), which isn't [`Class`]'s, so reading the rest by
+/// [`Class`]'s order would say settings that aren't there. RustGIS writes classes as objects.
+#[derive(Default)]
+struct ClassEntry(Class);
+
+impl std::ops::Deref for ClassEntry {
+    type Target = Class;
+    fn deref(&self) -> &Class {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ClassEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entry;
+        impl<'de> Visitor<'de> for Entry {
+            type Value = ClassEntry;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a label class")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                Class::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(ClassEntry)
+            }
+            /// Its name, the first entry; the rest consumed without being kept.
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let name = seq.next_element::<serde_json::Value>()?;
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ClassEntry(Class { name, ..Class::default() }))
+            }
+        }
+        d.deserialize_any(Entry)
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct Class {
     /// The class's name as written (a missing one is "Default", as the reader takes it).
@@ -308,7 +344,7 @@ struct Labels {
     #[serde(default)]
     repel: Option<serde_json::Value>,
     #[serde(default)]
-    classes: Vec<Class>,
+    classes: Vec<ClassEntry>,
 }
 
 #[derive(Deserialize)]
@@ -1175,18 +1211,40 @@ pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bo
 /// order, as `styles` are; `name` names the notices. Unreadable label settings give no notice:
 /// the styles themselves were read, so their labels were too.
 pub(crate) fn style_file_notices(text: &str, styles: &[crate::project::StyleItem], added: &[bool], name: &str) -> Vec<ReadNotice> {
+    /// A style as the audit reads it: its labels alone. A style holds no layer members, and the
+    /// reader ignores any a file has, so the audit doesn't read them either: an odd one can't
+    /// stop it.
+    #[derive(Deserialize)]
+    struct Style {
+        #[serde(default)]
+        labels: Labels,
+    }
     #[derive(Deserialize)]
     struct StyleFile {
-        styles: Vec<Layer>,
+        styles: Vec<Style>,
     }
     let raw = if text.trim_start().starts_with('[') {
-        serde_json::from_str::<Vec<Layer>>(text)
+        serde_json::from_str::<Vec<Style>>(text)
     } else {
         serde_json::from_str::<StyleFile>(text).map(|file| file.styles)
     };
     let Ok(raw) = raw else {
-        return Vec::new();
+        // The styles were read, so this is the audit's limit, not the file's: said, not passed over.
+        return vec![ReadNotice::from(format!(
+            "{}: the label settings of the style file couldn't be checked for what reading them changed",
+            crate::project::short_name(name)
+        ))];
     };
+    let raw: Vec<Layer> = raw
+        .into_iter()
+        .map(|s| Layer {
+            id: None,
+            name: String::new(),
+            labels: s.labels,
+            reference_scale: None,
+            diagram: rustgis_map::diagram::DiagramAudit::default(),
+        })
+        .collect();
     let is_added = |i: &usize| added.get(*i).copied().unwrap_or(false);
     let raw = raw.iter().enumerate().filter(|(i, _)| is_added(i)).map(|(_, l)| l);
     let retained = styles.iter().enumerate().filter(|(i, _)| is_added(i)).map(|(_, s)| &s.labels);

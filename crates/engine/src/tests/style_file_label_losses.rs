@@ -103,3 +103,27 @@ fn a_style_file_says_only_the_label_losses_of_the_styles_it_adds() {
     assert!(coded(&s, mark, LossCode::DroppedCalloutLine).is_empty(), "{:?}", said(&s, mark));
     assert!(said(&s, mark).iter().any(|n| n.contains("the first 1000 of the file's 1001 styles are added")), "{:?}", said(&s, mark));
 }
+
+/// A label class written as a list, in the reader's own field order, says nothing it doesn't
+/// lose: its field, size and bold aren't taken for a callout, a callout line or a distance.
+#[test]
+fn a_style_file_with_a_class_written_as_a_list_says_no_false_losses() {
+    let listed = with(style(), "classes", json!([["Extra", true, null, "name", 12, [0, 0, 0, 255], false, false]]));
+    let (s, mark) = add(&style_file(true, vec![listed]));
+    let style = s.project.styles.iter().find(|t| t.name == "Towns").unwrap();
+    assert_eq!(style.labels.classes.len(), 1, "the class is read");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", said(&s, mark));
+    assert!(!said(&s, mark).iter().any(|n| n.contains("the style file")), "{:?}", said(&s, mark));
+}
+
+/// A member a style doesn't hold, which the reader ignores, doesn't stop the audit: its labels'
+/// losses are still said.
+#[test]
+fn a_style_file_with_an_odd_layer_member_still_says_its_label_losses() {
+    let mut odd = with(style(), "callout_from", json!("bad"));
+    odd["diagram"] = json!("odd");
+    odd["reference_scale"] = json!({"odd": true});
+    let (s, mark) = add(&style_file(false, vec![odd]));
+    assert_eq!(coded(&s, mark, LossCode::DroppedCalloutLine).len(), 1, "{:?}", said(&s, mark));
+    assert!(!said(&s, mark).iter().any(|n| n.contains("couldn't be checked")), "{:?}", said(&s, mark));
+}
