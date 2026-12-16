@@ -1,0 +1,105 @@
+//! What `style.add` says of the label settings a style file loses as it is read, as a project's
+//! own styles say (#4706).
+
+use rustgis_data::loss::LossCode;
+use serde_json::{Value, json};
+
+use crate::Session;
+
+/// The notices given since `mark`.
+fn said(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().map(|n| n.text.clone()).collect()
+}
+
+/// A world's "Cities" style, named "Towns", as a style file holds it.
+fn style() -> Value {
+    let mut s = super::world();
+    s.run("style.new", &json!({"layer": "Cities", "name": "Towns"})).unwrap();
+    serde_json::to_value(&s.project.styles[0]).unwrap()
+}
+
+/// `styles` as a style file: under `styles` with the format, or (`bare`) a list.
+fn style_file(bare: bool, styles: Vec<Value>) -> String {
+    let file = if bare { json!(styles) } else { json!({"format": crate::project::FORMAT, "styles": styles}) };
+    serde_json::to_string(&file).unwrap()
+}
+
+/// `style` with its labels' `key` set to `value`.
+fn with(mut style: Value, key: &str, value: Value) -> Value {
+    style["labels"][key] = value;
+    style
+}
+
+/// Adds `text` to a new world: the notices it gives.
+fn add(text: &str) -> (Session, u64) {
+    let mut s = super::world();
+    let mark = s.notice_mark();
+    s.run("style.add", &json!({"text": text})).unwrap();
+    (s, mark)
+}
+
+/// The notices since `mark` with `code`.
+fn coded(s: &Session, mark: u64, code: LossCode) -> Vec<String> {
+    s.notices_since(mark).iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect()
+}
+
+/// A malformed callout line and label weight in a style file are said, the callout line with its
+/// code, whether the file lists its styles bare or under `styles`, and whatever the wrong type.
+#[test]
+fn a_style_file_with_malformed_label_settings_says_them() {
+    for bare in [false, true] {
+        for (line, weight) in [(json!("bad"), json!("heavy")), (json!(true), json!([1])), (json!(["x"]), json!(true))] {
+            let bad = with(with(style(), "callout_from", line.clone()), "weight", weight.clone());
+            let (s, mark) = add(&style_file(bare, vec![bad]));
+            let lines = coded(&s, mark, LossCode::DroppedCalloutLine);
+            assert_eq!(lines.len(), 1, "bare {bare}, {line}: {:?}", said(&s, mark));
+            assert!(lines[0].contains("1 callout line setting(s) that didn't read dropped while opening the style file"), "{}", lines[0]);
+            let weights = "1 label weight(s) not a whole number from 0 to 10 adjusted while opening the style file";
+            assert!(said(&s, mark).iter().any(|n| n.contains(weights)), "bare {bare}, {weight}: {:?}", said(&s, mark));
+            // The style is still added, its malformed settings read as the reader takes them.
+            let style = s.project.styles.iter().find(|t| t.name == "Towns").unwrap();
+            assert!(style.labels.default.callout_from.is_none());
+        }
+    }
+}
+
+/// A style file whose labels all read, or set a callout line and weight to null (none), says
+/// nothing of them.
+#[test]
+fn a_clean_style_file_says_no_label_losses() {
+    for bare in [false, true] {
+        let nulls = with(with(style(), "callout_from", Value::Null), "weight", Value::Null);
+        for styles in [vec![style()], vec![nulls]] {
+            let (s, mark) = add(&style_file(bare, styles));
+            let notices = s.notices_since(mark);
+            assert!(notices.iter().all(|n| n.loss().is_none()), "bare {bare}: {:?}", said(&s, mark));
+            assert!(!notices.iter().any(|n| n.text.contains("the style file")), "bare {bare}: {:?}", said(&s, mark));
+        }
+    }
+}
+
+/// Only the styles added are audited: one a later style of the same name replaces, or one past the
+/// styles a file adds, says nothing of its labels; the later one does.
+#[test]
+fn a_style_file_says_only_the_label_losses_of_the_styles_it_adds() {
+    let bad = with(style(), "callout_from", json!("bad"));
+    let (s, mark) = add(&style_file(true, vec![bad.clone(), style()]));
+    assert!(coded(&s, mark, LossCode::DroppedCalloutLine).is_empty(), "{:?}", said(&s, mark));
+    assert!(said(&s, mark).iter().any(|n| n.contains("1 style(s) replaced by a later one")), "{:?}", said(&s, mark));
+    let (s, mark) = add(&style_file(true, vec![style(), bad.clone()]));
+    assert_eq!(coded(&s, mark, LossCode::DroppedCalloutLine).len(), 1, "{:?}", said(&s, mark));
+
+    // Past the first 1000 styles.
+    let clean = style();
+    let mut styles: Vec<Value> = (0..1000)
+        .map(|i| {
+            let mut v = clean.clone();
+            v["name"] = json!(format!("S{i}"));
+            v
+        })
+        .collect();
+    styles.push(bad);
+    let (s, mark) = add(&style_file(false, styles));
+    assert!(coded(&s, mark, LossCode::DroppedCalloutLine).is_empty(), "{:?}", said(&s, mark));
+    assert!(said(&s, mark).iter().any(|n| n.contains("the first 1000 of the file's 1001 styles are added")), "{:?}", said(&s, mark));
+}

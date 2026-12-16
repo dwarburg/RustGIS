@@ -1169,3 +1169,26 @@ pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bo
     notices.extend(as_notices(hidden(std::iter::once(layer))));
     only(notices, diagrams)
 }
+
+/// The same audit for a style file (`style.add`), its styles a bare list or under `styles`, as
+/// a project's own `styles` are audited (#4706): only the styles `added` marks, in the file's
+/// order, as `styles` are; `name` names the notices. Unreadable label settings give no notice:
+/// the styles themselves were read, so their labels were too.
+pub(crate) fn style_file_notices(text: &str, styles: &[crate::project::StyleItem], added: &[bool], name: &str) -> Vec<ReadNotice> {
+    #[derive(Deserialize)]
+    struct StyleFile {
+        styles: Vec<Layer>,
+    }
+    let raw = if text.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<Layer>>(text)
+    } else {
+        serde_json::from_str::<StyleFile>(text).map(|file| file.styles)
+    };
+    let Ok(raw) = raw else {
+        return Vec::new();
+    };
+    let is_added = |i: &usize| added.get(*i).copied().unwrap_or(false);
+    let raw = raw.iter().enumerate().filter(|(i, _)| is_added(i)).map(|(_, l)| l);
+    let retained = styles.iter().enumerate().filter(|(i, _)| is_added(i)).map(|(_, s)| &s.labels);
+    only(count(raw, retained, name, "the style file"), false)
+}
