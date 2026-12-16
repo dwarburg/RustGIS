@@ -578,23 +578,25 @@ pub fn series_extent(e: &rustgis_geom::Extent, margin: f64) -> rustgis_geom::Ext
 /// take their box and count them, as drawing the page reads them. On a map in another system it
 /// converts them only up to [`SERIES_DRAWN_MAX_VERTICES`]. A larger feature is fitted by the box
 /// round it in its own system, converted as a box to longitude/latitude and drawn on the map: more
-/// room round it than its places need, the more so for a diagonal or curved feature.
-pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, margin: f64) -> rustgis_geom::Extent {
-    let Some(g) = layer.dataset.features.geometry(row) else { return rustgis_geom::Extent::EMPTY };
+/// room round it than its places need, the more so for a diagonal or curved feature, said by
+/// [`SeriesPlane::boxed`] so the caller can report it.
+pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, margin: f64) -> SeriesPlane {
+    let exact = |extent| SeriesPlane { extent, boxed: false };
+    let Some(g) = layer.dataset.features.geometry(row) else { return exact(rustgis_geom::Extent::EMPTY) };
     // The box round it in the layer's own system: no place converted.
     let own = g.extent();
     if own.is_empty() {
-        return rustgis_geom::Extent::EMPTY;
+        return exact(rustgis_geom::Extent::EMPTY);
     }
     let finite = |e: &rustgis_geom::Extent| !e.is_empty() && [e.min_x, e.min_y, e.max_x, e.max_y].iter().all(|v| v.is_finite());
     let held = flat.held(layer.dataset.coord_crs()).ok();
     // On a map in the layer's own system the feature is drawn as it is: its box.
     if held.as_ref().is_some_and(|h| h.is_identity()) && finite(&own) {
-        return if own.width() <= 0.0 && own.height() <= 0.0 {
+        return exact(if own.width() <= 0.0 && own.height() <= 0.0 {
             flat.extent(&series_extent(&layer.dataset.extent_to_lonlat(&own), margin))
         } else {
             own.padded(margin, 0.0)
-        };
+        });
     }
     let few = g.coord_count() <= SERIES_DRAWN_MAX_VERTICES;
     // Its places in longitude/latitude, converted one by one while there are few; past that, the
@@ -602,11 +604,24 @@ pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, m
     let lonlat = || {
         if few { layer.dataset.lonlat_extent_of(std::iter::once(g)) } else { layer.dataset.extent_to_lonlat(&own) }
     };
+    // A lone place (all of a feature's places at one point) converts exactly as a box.
     if own.width() <= 0.0 && own.height() <= 0.0 {
-        return flat.extent(&series_extent(&lonlat(), margin));
+        return exact(flat.extent(&series_extent(&lonlat(), margin)));
     }
     let drawn = held.filter(|_| few).map(|held| held.geometry(g)).filter(|(_, lost)| !lost).map(|(drawn, _)| drawn.extent()).filter(finite);
-    drawn.unwrap_or_else(|| flat.extent(&lonlat())).padded(margin, 0.0)
+    let extent = drawn.unwrap_or_else(|| flat.extent(&lonlat())).padded(margin, 0.0);
+    SeriesPlane { boxed: !few && !extent.is_empty(), extent }
+}
+
+/// What [`series_plane`] gives: the extent a series frame fits, and whether the feature was past
+/// [`SERIES_DRAWN_MAX_VERTICES`] and so fitted by the box round it in its own system, converted as
+/// a box (`approximated.series-fit`).
+#[derive(Clone, Copy, Debug)]
+pub struct SeriesPlane {
+    /// In the map's coordinates, with the margin; empty when the map can't place the feature.
+    pub extent: rustgis_geom::Extent,
+    /// Fitted by the converted box round the feature, not by its places as the map draws them.
+    pub boxed: bool,
 }
 
 /// The most places of a page's feature [`series_plane`] converts onto a map in another system to

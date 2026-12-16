@@ -1566,8 +1566,13 @@ prints at that scale with `"margin": 0`, to the projection's scale factor: a fra
 measured on the ground, so it can differ from the sheets' by a few parts in ten thousand in a UTM
 zone. A lone point, which has no size to take a margin of, shows 0.01° around it. Bind a
 scale bar to the series frame; `{scale}` text uses the layout's first
-map frame, so keep the series on that frame when using it. A feature without geometry or with
-an empty extent leaves the frame at the preceding view.
+map frame, so keep the series on that frame when using it. A feature without geometry, or none the
+frame's map can place (all of it past a polar or orthographic map's horizon), leaves the frame at
+the preceding view, said with
+[`changed.series-frame`](loss-codes.md#changed.series-frame); an export of every page says once
+how many pages did. On a map in another coordinate system than the index layer's, a feature of
+more than 20,000 places is fitted to the box round it, with more room round it than its margin,
+said with [`approximated.series-fit`](loss-codes.md#approximated.series-fit).
 
 For a locator, add a second map frame and pan/zoom it to the whole study area. Select that
 locator frame, then **Publish › Map Frames › Extent Indicator** and choose the main frame.

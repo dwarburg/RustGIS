@@ -2,8 +2,14 @@
 //! feature to the frame, with no spare added to it.
 
 use crate::{Project, Session};
+use rustgis_data::loss::LossCode;
 use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
 use serde_json::json;
+
+/// The texts of the notices with `code` since `mark`.
+fn coded(s: &Session, mark: u64, code: LossCode) -> Vec<String> {
+    s.notices_since(mark).iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect()
+}
 
 /// Three 1,500 × 1,000 m sheets in UTM zone 24S (EPSG:31984), 3 km apart, as in the issue, on a
 /// map in `projection`, and a layout with a 210 × 140 mm frame: a sheet fills it at 1:7,143.
@@ -13,6 +19,11 @@ fn atlas(projection: &str) -> Session {
 
 /// [`atlas`] with `extra`, a fourth sheet named "Extra", after the three.
 fn atlas_with(projection: &str, extra: Option<Geometry>) -> Session {
+    atlas_rows(projection, extra.map(Some).into_iter().collect())
+}
+
+/// [`atlas`] with `extra` after the three sheets, each named "Extra" (`None`: no geometry).
+fn atlas_rows(projection: &str, extra: Vec<Option<Geometry>>) -> Session {
     let mut s = Session::new(Project::default());
     s.run("map.projection", &json!({"type": projection})).unwrap();
     let mut index = Dataset::new("Sheets", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
@@ -32,8 +43,8 @@ fn atlas_with(projection: &str, extra: Option<Geometry>) -> Session {
             vec![Cell::Text(format!("Sheet {}", k + 1))],
         );
     }
-    if let Some(extra) = extra {
-        index.push(Some(extra), vec![Cell::Text("Extra".into())]);
+    for extra in extra {
+        index.push(extra, vec![Cell::Text("Extra".into())]);
     }
     s.map_mut().add_dataset(index);
     let map = s.map().name.clone();
@@ -142,12 +153,24 @@ fn dense_sheet(places: usize) -> Geometry {
 #[test]
 fn a_series_page_reprojects_a_feature_only_up_to_a_bound() {
     let limit = rustgis_map::layout::SERIES_DRAWN_MAX_VERTICES;
+    // The notice and `approximated.series-fit` give the limit in words.
+    assert_eq!(limit, 20_000, "say the new limit in the notice in series.rs and in loss.rs");
     for (places, drawn) in [(limit, true), (limit + 8, false)] {
         let sheet = dense_sheet(places);
         assert!(sheet.coord_count() <= places && sheet.coord_count() + 4 > places, "{}", sheet.coord_count());
         let mut s = atlas_with("EPSG:31983", Some(sheet));
         let row = 3;
+        let mark = s.notice_mark();
         let fitted = page_scale(&mut s, 0.0, row);
+        let said = coded(&s, mark, LossCode::ApproximatedSeriesFit);
+        if drawn {
+            assert!(said.is_empty(), "{places}: {said:?}");
+        } else {
+            assert!(
+                said.len() == 1 && said[0].starts_with("1 map series page(s) fitted to the box") && said[0].contains("20,000"),
+                "{places}: {said:?}"
+            );
+        }
         let boxed = box_scale(&s, row);
         let sparse = page_scale(&mut s, 0.0, 0);
         if drawn {
@@ -174,8 +197,94 @@ fn a_series_page_the_map_cant_place_leaves_the_frame() {
     };
     let before = shown(&s);
     s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+    let mark = s.notice_mark();
     let step = s.run("layout.seriesPage", &json!({"layout": "L", "page": "next"})).unwrap();
     assert_eq!(step["page"], json!(1));
     let after = shown(&s);
     assert!(after.0.x == before.0.x && after.0.y == before.0.y && after.1 == before.1, "{before:?} then {after:?}");
+    let said = coded(&s, mark, LossCode::ChangedSeriesFrame);
+    assert!(said.len() == 1 && said[0].starts_with("1 map series page(s) left the frame where it was"), "{said:?}");
+}
+
+/// A page whose feature has no geometry steps to its page and leaves the frame, said; a page
+/// with one, on a map in its own system, says nothing.
+#[test]
+fn a_series_page_without_geometry_leaves_the_frame_said() {
+    let mut s = atlas_rows("EPSG:31984", vec![None]);
+    s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.seriesPage", &json!({"layout": "L", "page": 2})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
+    let before = page_frame(&s);
+    let mark = s.notice_mark();
+    assert_eq!(s.run("layout.seriesPage", &json!({"layout": "L", "page": 3})).unwrap()["page"], json!(3));
+    assert_eq!(page_frame(&s), before);
+    let said = coded(&s, mark, LossCode::ChangedSeriesFrame);
+    assert!(said.len() == 1 && said[0].starts_with("1 map series page(s) left the frame where it was"), "{said:?}");
+}
+
+/// An export of every page says once how many pages kept their frame: the three sheets at 20° S
+/// on a north polar map, which shows only the north.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_export_of_every_page_counts_the_pages_that_kept_their_frame_once() {
+    let mut s = atlas("EPSG:3413");
+    s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-series-kept-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("series.pdf");
+    let mark = s.notice_mark();
+    s.run("layout.export", &json!({"layout": "L", "path": out, "allPages": true, "dpi": 36})).unwrap();
+    let said = coded(&s, mark, LossCode::ChangedSeriesFrame);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(said.len() == 1 && said[0].starts_with("3 map series page(s) left the frame"), "{said:?}");
+}
+
+/// The series frame's centre and scale.
+fn page_frame(s: &Session) -> (f64, f64, f64) {
+    match &s.project.layouts[0].element(1).unwrap().kind {
+        rustgis_map::layout::ElementKind::MapFrame { center, scale, .. } => (center.x, center.y, *scale),
+        other => panic!("not a map frame: {other:?}"),
+    }
+}
+
+/// An export of every page says once that a page was fitted by its box; one of every page of
+/// sheets the map places as drawn says neither kind.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_export_of_every_page_counts_the_pages_fitted_by_their_box_once() {
+    let limit = rustgis_map::layout::SERIES_DRAWN_MAX_VERTICES;
+    for (projection, extra, boxed) in [("EPSG:31983", Some(dense_sheet(limit + 8)), 1), ("EPSG:31984", None, 0)] {
+        let mut s = atlas_with(projection, extra);
+        s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("rustgis-series-boxed-{}-{boxed}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = s.notice_mark();
+        s.run("layout.export", &json!({"layout": "L", "path": dir.join("series.pdf"), "allPages": true, "dpi": 36})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = coded(&s, mark, LossCode::ApproximatedSeriesFit);
+        assert_eq!(said.len(), boxed, "{projection}: {said:?}");
+        if boxed > 0 {
+            assert!(said[0].starts_with("1 map series page(s) fitted to the box"), "{said:?}");
+        }
+        assert!(coded(&s, mark, LossCode::ChangedSeriesFrame).is_empty(), "{projection}");
+    }
+}
+
+/// A series whose index lost all its features refuses to step, as `layout.series` refuses such an
+/// index, rather than saying a page of no feature kept its frame.
+#[test]
+fn a_series_of_an_emptied_index_refuses_to_step() {
+    let mut s = atlas("EPSG:31984");
+    s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+    let id = s.map().layer_by_name("Sheets").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().dataset = Dataset::new("Sheets", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let mark = s.notice_mark();
+    for page in [json!("next"), json!("previous"), json!("current")] {
+        let refused = s.run("layout.seriesPage", &json!({"layout": "L", "page": page})).unwrap_err();
+        assert!(refused.contains("the index layer has no features"), "{refused}");
+    }
+    assert!(s.run("layout.seriesRefresh", &json!({"layout": "L"})).unwrap_err().contains("no features"));
+    assert!(coded(&s, mark, LossCode::ChangedSeriesFrame).is_empty());
 }

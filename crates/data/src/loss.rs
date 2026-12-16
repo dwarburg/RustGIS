@@ -413,6 +413,18 @@ loss_codes! {
         "A map frame shaped by a layer's polygons was cut to a thinned outline of them, as a block diagram cut to polygons is: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides.",
         "Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons.",
     ),
+    ChangedSeriesFrame => (
+        "changed.series-frame",
+        Changed,
+        "A map series page left its frame showing what it showed before, because its feature has no geometry, or none the frame's map can place (all of it past an orthographic or polar map's horizon, or places that can't be converted).",
+        "Give the page's feature a geometry, or show the frame's map in a projection that shows where the feature is.",
+    ),
+    ApproximatedSeriesFit => (
+        "approximated.series-fit",
+        Approximated,
+        "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: the feature has more than 20,000 places on a map in another coordinate system, which a page step doesn't convert one by one.",
+        "Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.",
+    ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",
         Changed,

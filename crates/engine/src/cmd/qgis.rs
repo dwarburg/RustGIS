@@ -1771,6 +1771,9 @@ struct Series {
     /// Whose first feature has no geometry, or none the map can place: its map kept at QGIS's
     /// saved extent.
     unplaced: usize,
+    /// Whose first feature, past `SERIES_DRAWN_MAX_VERTICES` places on a map in another system,
+    /// was fitted by the box round it, converted as a box.
+    boxed: usize,
     /// Landed over several pages, each page's series stepping on its own where QGIS draws every
     /// page for the same feature.
     paged: usize,
@@ -1794,16 +1797,35 @@ impl Series {
             (self.points, "atlases of points, zoomed to an area around each where QGIS keeps its map's scale"),
             (self.texts, qgis::ATLAS_TEXTS_LEFT),
             (self.small, "maps following an atlas whose first feature is too small for a frame's largest scale (2:1), shown at 2:1"),
-            (
-                self.unplaced,
-                "atlases whose first feature has no geometry, or none the map can place, their map at its extent in QGIS until a page with one",
-            ),
             (self.paged, "atlases over several pages, a map series on each page stepping through their features on its own"),
         ];
         for (n, what) in approximated {
             if n > 0 {
                 report.approximated("", format!("its print layouts' {what} ({n})"));
             }
+        }
+        // As stepping the series says them (`changed.series-frame`, `approximated.series-fit`).
+        if self.unplaced > 0 {
+            report.lost(
+                "",
+                NoteKind::Approximated,
+                LossCode::ChangedSeriesFrame,
+                format!(
+                    "its print layouts' atlases whose first feature has no geometry, or none the map can place, their map at its extent in QGIS until a page with one ({})",
+                    self.unplaced
+                ),
+            );
+        }
+        if self.boxed > 0 {
+            report.lost(
+                "",
+                NoteKind::Approximated,
+                LossCode::ApproximatedSeriesFit,
+                format!(
+                    "its print layouts' atlases whose first feature has more than 20,000 places, its map fitted to the box round it, with more room round it than its margin ({})",
+                    self.boxed
+                ),
+            );
         }
     }
 }
@@ -1875,10 +1897,12 @@ fn land_series(
                     _ => 0.0,
                 };
                 let plane = rustgis_map::layout::series_plane(shown, &map.flat(), 0, read.margin);
-                rustgis_map::layout::fit_scale_plane_exact(map, &plane, (e.w, e.h), bearing)
+                rustgis_map::layout::fit_scale_plane_exact(map, &plane.extent, (e.w, e.h), bearing).map(|fit| (fit, plane.boxed))
             })
             .flatten();
         series.unplaced += once * usize::from(fit.is_none());
+        series.boxed += once * usize::from(fit.is_some_and(|(_, boxed)| boxed));
+        let fit = fit.map(|(fit, _)| fit);
         if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
             *center = c;
             *scale = sc;
