@@ -220,3 +220,42 @@ fn a_list_form_class_with_moved_labels_does_not_hide_a_dropped_move_in_another_c
     );
     assert!(notes.iter().any(|n| n.contains("1 label class(es) written as a list, their settings past the name not checked")), "{notes:?}");
 }
+
+/// A duplicate list-form class that the reader drops is not counted in the unchecked-list notice.
+#[test]
+fn a_dropped_duplicate_list_form_class_is_not_counted_as_unchecked() {
+    let class = json!(["Extra", true, null, "name", 12, [0, 0, 0, 255], false, false]);
+    let listed = with(style(), "classes", json!([class.clone(), class]));
+    let (s, mark) = add(&style_file(true, vec![listed]));
+    let kept = s.project.styles.iter().find(|t| t.name == "Towns").unwrap();
+    assert_eq!(kept.labels.classes.len(), 1);
+    let notes = said(&s, mark);
+    assert!(notes.iter().any(|n| n.contains("1 label class(es) written as a list, their settings past the name not checked")), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("1 label class(es) with no name, or the name of an earlier class or of Default, dropped")),
+        "{notes:?}"
+    );
+}
+
+/// An extra layer added during repair (such as a converted COG raster with a fresh id placed
+/// before a feature layer) must not consume the feature layer's raw entry and cause a false
+/// moved-label loss notice.
+#[test]
+fn a_generated_layer_before_a_feature_layer_causes_no_false_moved_label_loss() {
+    let mut s = super::world();
+    let city = s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
+    city.labels.default.moved.push(rustgis_map::symbology::MovedLabel { id: 1, at: [10.0, 20.0] });
+    let saved_map = s.map().clone();
+    let text = serde_json::to_string(&saved_map).unwrap();
+
+    // Simulate a generated layer inserted before existing layers with a fresh id and new name.
+    let mut repaired = saved_map;
+    let mut extra = repaired.layers[0].clone();
+    extra.id = repaired.layers.iter().map(|l| l.id).max().unwrap_or(0) + 100;
+    extra.name = "Generated COG".into();
+    extra.labels.default.moved.clear();
+    repaired.layers.insert(0, extra);
+
+    let notices = crate::project::label_losses::map_notices(&text, &repaired, false, false);
+    assert!(notices.is_empty(), "{notices:?}");
+}
