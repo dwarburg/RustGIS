@@ -623,12 +623,13 @@ pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, m
     // Past the bound, a place that couldn't be converted, or a system the map can't hold: the box
     // round its places, converted as a box.
     let extent = flat.extent(&lonlat()).padded(margin, 0.0);
-    SeriesPlane { boxed: !few && !extent.is_empty(), extent }
+    // Fitted by a box, not by the places drawn: said by the caller (`approximated.series-fit`).
+    SeriesPlane { boxed: !extent.is_empty(), extent }
 }
 
-/// What [`series_plane`] gives: the extent a series frame fits, and whether the feature was past
-/// [`SERIES_DRAWN_MAX_VERTICES`] and so fitted by the box round it in its own system, converted as
-/// a box (`approximated.series-fit`).
+/// What [`series_plane`] gives: the extent a series frame fits, and whether the feature was fitted
+/// by the box round it, converted as a box (`approximated.series-fit`): past
+/// [`SERIES_DRAWN_MAX_VERTICES`], or with a place the map couldn't convert.
 #[derive(Clone, Copy, Debug)]
 pub struct SeriesPlane {
     /// In the map's coordinates, with the margin; empty when the map can't place the feature.

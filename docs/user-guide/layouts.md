@@ -1570,9 +1570,9 @@ map frame, so keep the series on that frame when using it. A feature without geo
 frame's map can place (all of it past a polar or orthographic map's horizon), leaves the frame at
 the preceding view, said with
 [`changed.series-frame`](loss-codes.md#changed.series-frame); an export of every page says once
-how many pages did. On a map in another coordinate system than the index layer's, a feature of
-more than 20,000 places is fitted to the box round it, with more room round it than its margin,
-said with [`approximated.series-fit`](loss-codes.md#approximated.series-fit).
+how many pages did, and which. On a map in another coordinate system than the index layer's, a feature of
+more than 20,000 places, or with places the map can't convert, is fitted to the box round it,
+with more room round it than its margin, said with [`approximated.series-fit`](loss-codes.md#approximated.series-fit).
 
 For a locator, add a second map frame and pan/zoom it to the whole study area. Select that
 locator frame, then **Publish › Map Frames › Extent Indicator** and choose the main frame.

@@ -237,7 +237,7 @@ fn an_export_of_every_page_counts_the_pages_that_kept_their_frame_once() {
     s.run("layout.export", &json!({"layout": "L", "path": out, "allPages": true, "dpi": 36})).unwrap();
     let said = coded(&s, mark, LossCode::ChangedSeriesFrame);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(said.len() == 1 && said[0].starts_with("3 map series page(s) left the frame"), "{said:?}");
+    assert!(said.len() == 1 && said[0].starts_with("3 map series page(s) left the frame where it was (pages 1, 2 and 3)"), "{said:?}");
 }
 
 /// The series frame's centre and scale.
@@ -266,7 +266,7 @@ fn an_export_of_every_page_counts_the_pages_fitted_by_their_box_once() {
         let said = coded(&s, mark, LossCode::ApproximatedSeriesFit);
         assert_eq!(said.len(), boxed, "{projection}: {said:?}");
         if boxed > 0 {
-            assert!(said[0].starts_with("1 map series page(s) fitted to the box"), "{said:?}");
+            assert!(said[0].starts_with("1 map series page(s) fitted to the box round their feature (page 4)"), "{said:?}");
         }
         assert!(coded(&s, mark, LossCode::ChangedSeriesFrame).is_empty(), "{projection}");
     }
@@ -321,5 +321,33 @@ fn a_series_page_of_places_the_map_doesnt_show_keeps_the_frame_said() {
         let said = coded(&s, mark, LossCode::ChangedSeriesFrame);
         assert_eq!(said.len(), usize::from(kept), "{page:?}: {said:?}");
         assert_eq!(page_frame(&s) == before, kept, "{page:?}");
+    }
+}
+
+/// A sheet with a place the map's system can't convert (a number far past any the layer's system
+/// covers) is fitted by the box round the places that convert, said; the same sheet
+/// without it is fitted as drawn, unsaid.
+#[test]
+fn a_series_page_with_a_place_that_cant_be_converted_is_said_fitted_by_its_box() {
+    let sheet = |far: bool| {
+        let (x, y) = (360_000.0, 7_750_000.0);
+        let mut ring = vec![Coord::new(x, y), Coord::new(x + 1_500.0, y), Coord::new(x + 1_500.0, y + 1_000.0)];
+        if far {
+            ring.push(Coord::new(1e30, 1e30));
+        }
+        ring.extend([Coord::new(x, y + 1_000.0), Coord::new(x, y)]);
+        Geometry::Polygon(vec![vec![ring]])
+    };
+    for far in [true, false] {
+        let mut s = atlas_with("EPSG:31983", Some(sheet(far)));
+        s.run("layout.series", &json!({"layout": "L", "layer": "Sheets", "nameField": "name", "frame": 1, "margin": 0})).unwrap();
+        let mark = s.notice_mark();
+        s.run("layout.seriesPage", &json!({"layout": "L", "page": 3})).unwrap();
+        let said = coded(&s, mark, LossCode::ApproximatedSeriesFit);
+        assert_eq!(said.len(), usize::from(far), "{said:?}");
+        if far {
+            assert!(said[0].starts_with("1 map series page(s) fitted to the box round their feature,"), "{said:?}");
+        }
+        assert!(coded(&s, mark, LossCode::ChangedSeriesFrame).is_empty(), "{far}");
     }
 }

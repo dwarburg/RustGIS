@@ -3,12 +3,39 @@
 use super::*;
 use rustgis_data::loss::LossCode;
 
-/// Said for the pages a step leaves the frame on (`changed.series-frame`).
+/// Said for a step that leaves the frame where it was (`changed.series-frame`), counted, so steps
+/// a model or script runs say it once.
 const SERIES_FRAME_KEPT: &str =
     "{n} map series page(s) left the frame where it was: the page's feature has no geometry, or none the frame's map can place";
 
-/// Said for the pages a step fits by the box round their feature (`approximated.series-fit`).
-const SERIES_FIT_BOXED: &str = "{n} map series page(s) fitted to the box round a feature of more than 20,000 places, converted as a box to the frame's map, so with more room round it than its margin";
+/// Said for a step that fits the page by the box round its feature (`approximated.series-fit`),
+/// counted as [`SERIES_FRAME_KEPT`] is.
+const SERIES_FIT_BOXED: &str = "{n} map series page(s) fitted to the box round their feature, converted as a box to the frame's map, so with more room round it than its margin: a feature of more than 20,000 places, or with places that can't be converted";
+
+/// [`SERIES_FRAME_KEPT`] for an export of every page, naming the pages.
+const SERIES_FRAME_KEPT_PAGES: &str =
+    "{n} map series page(s) left the frame where it was ({pages}): the page's feature has no geometry, or none the frame's map can place";
+
+/// [`SERIES_FIT_BOXED`] for an export of every page, naming the pages.
+const SERIES_FIT_BOXED_PAGES: &str = "{n} map series page(s) fitted to the box round their feature ({pages}), converted as a box to the frame's map, so with more room round it than its margin: a feature of more than 20,000 places, or with places that can't be converted";
+
+/// The most pages a notice names; the rest are counted.
+const NAMED_PAGES: usize = 10;
+
+/// `pages` (0-based) as a notice names them, numbered from 1: "page 3", "pages 3, 7 and 12", or
+/// the first [`NAMED_PAGES`] and how many more.
+fn page_list(pages: &[usize]) -> String {
+    let named: Vec<String> = pages.iter().take(NAMED_PAGES).map(|p| p.saturating_add(1).to_string()).collect();
+    let more = pages.len().saturating_sub(NAMED_PAGES);
+    match (named.as_slice(), more) {
+        ([one], 0) => format!("page {one}"),
+        (list, 0) => match list.split_last() {
+            Some((last, rest)) => format!("pages {} and {last}", rest.join(", ")),
+            None => String::new(),
+        },
+        (list, more) => format!("pages {} and {more} more", list.join(", ")),
+    }
+}
 
 pub(in crate::cmd::layout) fn series(s: &mut Session, p: &Value) -> CmdResult {
     let li = index(s, p)?;
@@ -84,7 +111,8 @@ pub(in crate::cmd::layout) fn series_layer(
 /// with its loss code.
 pub(in crate::cmd::layout) fn series_page(s: &mut Session, p: &Value) -> CmdResult {
     let (stepped, fit) = series_step(s, p)?;
-    say_series_fits(s, fit.tally());
+    s.notify_counted(Some(LossCode::ChangedSeriesFrame), SERIES_FRAME_KEPT, u32::from(fit == SeriesFit::Kept));
+    s.notify_counted(Some(LossCode::ApproximatedSeriesFit), SERIES_FIT_BOXED, u32::from(fit == SeriesFit::Boxed));
     Ok(stepped)
 }
 
@@ -93,24 +121,48 @@ pub(in crate::cmd::layout) fn series_page(s: &mut Session, p: &Value) -> CmdResu
 pub(in crate::cmd::layout) enum SeriesFit {
     /// To the feature as the frame's map draws it.
     Drawn,
-    /// To the box round a feature past `SERIES_DRAWN_MAX_VERTICES`, converted as a box.
+    /// To the box round its feature, converted as a box: one past `SERIES_DRAWN_MAX_VERTICES`,
+    /// or with places that can't be converted.
     Boxed,
     /// Not at all: the feature has no geometry, or none the map can place.
     Kept,
 }
 
-impl SeriesFit {
-    /// Pages left where they were and pages fitted by their box: one, or none.
-    pub(in crate::cmd::layout) fn tally(self) -> (u32, u32) {
-        (u32::from(self == Self::Kept), u32::from(self == Self::Boxed))
+/// The pages (0-based) an export of every page left the frame on or fitted by their box, to say
+/// once a kind.
+#[derive(Default)]
+pub(in crate::cmd::layout) struct SeriesFits {
+    kept: Vec<usize>,
+    boxed: Vec<usize>,
+}
+
+impl SeriesFits {
+    /// Counts `page` by how it fitted.
+    pub(in crate::cmd::layout) fn add(&mut self, page: usize, fit: SeriesFit) {
+        match fit {
+            SeriesFit::Kept => self.kept.push(page),
+            SeriesFit::Boxed => self.boxed.push(page),
+            SeriesFit::Drawn => {}
+        }
     }
 }
 
-/// Says `kept` pages left the frame where it was and `boxed` pages were fitted by their box, each
-/// kind once with its count: for one step, or every page of an export.
-pub(in crate::cmd::layout) fn say_series_fits(s: &mut Session, (kept, boxed): (u32, u32)) {
-    s.notify_counted(Some(LossCode::ChangedSeriesFrame), SERIES_FRAME_KEPT, kept);
-    s.notify_counted(Some(LossCode::ApproximatedSeriesFit), SERIES_FIT_BOXED, boxed);
+/// Says the pages of an export left where they were and those fitted by their box, each kind once
+/// with its count and the pages it names. Once an export, so not merged as a step's counted notice
+/// is.
+pub(in crate::cmd::layout) fn say_series_fits(s: &mut Session, fits: &SeriesFits) {
+    for (code, template, pages) in [
+        (LossCode::ChangedSeriesFrame, SERIES_FRAME_KEPT_PAGES, &fits.kept),
+        (LossCode::ApproximatedSeriesFit, SERIES_FIT_BOXED_PAGES, &fits.boxed),
+    ] {
+        if !pages.is_empty() {
+            let text = crate::notice_text::NoticeText::format(
+                template,
+                [("n", pages.len().to_string().into()), ("pages", page_list(pages).into())],
+            );
+            s.notify_loss(code, text);
+        }
+    }
 }
 
 /// [`series_page`] without saying how the page fitted: its result and how it fitted, for the
@@ -167,4 +219,19 @@ pub(in crate::cmd::layout) fn series_step(s: &mut Session, p: &Value) -> Result<
         sr.page = page;
     }
     Ok((json!({"page": page, "pages": n, "name": name}), fit))
+}
+
+#[cfg(test)]
+mod page_list_tests {
+    use super::page_list;
+
+    /// A notice names its pages from 1: one, a few joined with "and", past ten the first ten and
+    /// how many more.
+    #[test]
+    fn a_notice_names_its_pages_from_one_and_counts_past_ten() {
+        assert_eq!(page_list(&[2]), "page 3");
+        assert_eq!(page_list(&[0, 6, 11]), "pages 1, 7 and 12");
+        let many: Vec<usize> = (0..13).collect();
+        assert_eq!(page_list(&many), "pages 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 3 more");
+    }
 }

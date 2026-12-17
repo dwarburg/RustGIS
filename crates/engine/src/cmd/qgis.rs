@@ -1822,7 +1822,7 @@ impl Series {
                 NoteKind::Approximated,
                 LossCode::ApproximatedSeriesFit,
                 format!(
-                    "its print layouts' atlases whose first feature has more than 20,000 places, its map fitted to the box round it, with more room round it than its margin ({})",
+                    "its print layouts' atlases whose first feature has more than 20,000 places or places the map can't convert, its map fitted to the box round it, with more room round it than its margin ({})",
                     self.boxed
                 ),
             );

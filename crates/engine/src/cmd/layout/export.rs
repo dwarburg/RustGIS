@@ -299,8 +299,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     // Each table cut on a page, as its first such page cut it.
     let mut cut = BTreeMap::<u32, rustgis_render::layout::TableCut>::new();
     // The pages whose frame stayed where it was, and those fitted by their feature's box, said
-    // once each with their counts.
-    let mut fits = (0u32, 0u32);
+    // once each with their counts and the pages.
+    let mut fits = SeriesFits::default();
     let render_pages = || -> Result<(Vec<rustgis_render::pdf::Page>, Option<Vec<u8>>), String> {
         let mut out = Vec::new();
         let mut png = None;
@@ -311,8 +311,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         }
         for page in &pages {
             if stepping {
-                let (kept, boxed) = series_step(s, &json!({"layout": li, "page": page}))?.1.tally();
-                fits = (fits.0.saturating_add(kept), fits.1.saturating_add(boxed));
+                let fit = series_step(s, &json!({"layout": li, "page": page}))?.1;
+                fits.add(*page, fit);
             }
             let layout = s.project.layouts.get(li).ok_or("no layout")?;
             let info = rustgis_render::layout::PageInfo {
@@ -426,7 +426,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         *cur = saved.clone();
     }
     let (pages, png) = result?;
-    say_series_fits(s, fits);
+    say_series_fits(s, &fits);
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&saved, &clipped.into_iter().collect::<Vec<_>>()) {
         s.warn(note);
     }

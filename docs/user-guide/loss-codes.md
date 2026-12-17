@@ -564,15 +564,15 @@ A map frame shaped by a layer's polygons was cut to a thinned outline of them, a
 
 A map series page left its frame showing what it showed before, because its feature has no geometry, or none the frame's map can place (all of it past an orthographic or polar map's horizon, or places that can't be converted).
 
-**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), and exporting every page of a series, which says once how many pages kept their frame, and opening a QGIS project with an atlas whose first feature has no geometry, or none the map can place.
+**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), and exporting every page of a series, which says once how many pages kept their frame, and which, and opening a QGIS project with an atlas whose first feature has no geometry, or none the map can place.
 
 **What to do:** Give the page's feature a geometry, or show the frame's map in a projection that shows where the feature is.
 
 ### `approximated.series-fit` { #approximated.series-fit }
 
-A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: the feature has more than 20,000 places on a map in another coordinate system, which a page step doesn't convert one by one.
+A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.
 
-**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), exporting every page of a series (said once, with a count), and opening a QGIS project with an atlas whose first feature is that large.
+**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), exporting every page of a series (said once, with a count and the pages), and opening a QGIS project with an atlas whose first feature is one of these.
 
 **What to do:** Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.
 

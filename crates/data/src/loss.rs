@@ -422,7 +422,7 @@ loss_codes! {
     ApproximatedSeriesFit => (
         "approximated.series-fit",
         Approximated,
-        "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: the feature has more than 20,000 places on a map in another coordinate system, which a page step doesn't convert one by one.",
+        "A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.",
         "Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.",
     ),
     ChangedGridTypeStep => (
