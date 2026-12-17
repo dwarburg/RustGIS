@@ -105,15 +105,41 @@ fn a_style_file_says_only_the_label_losses_of_the_styles_it_adds() {
 }
 
 /// A label class written as a list, in the reader's own field order, says nothing it doesn't
-/// lose: its field, size and bold aren't taken for a callout, a callout line or a distance.
+/// lose: its field, size and bold aren't taken for a callout, a callout line or a distance. Its
+/// settings past the name aren't checked, and that is said, with a count: so a bad setting in it
+/// (`stack` at its 15th place) isn't passed over unsaid.
 #[test]
-fn a_style_file_with_a_class_written_as_a_list_says_no_false_losses() {
-    let listed = with(style(), "classes", json!([["Extra", true, null, "name", 12, [0, 0, 0, 255], false, false]]));
+fn a_style_file_with_a_class_written_as_a_list_says_it_isnt_checked_and_no_false_losses() {
+    let short = json!(["Extra", true, null, "name", 12, [0, 0, 0, 255], false, false]);
+    let bad_stack = json!(["Extra", true, null, "name", 12, [0, 0, 0, 255], false, false, null, null, null, null, "Auto", false, "bad"]);
+    for class in [short, bad_stack] {
+        let listed = with(style(), "classes", json!([class]));
+        let (s, mark) = add(&style_file(true, vec![listed]));
+        let style = s.project.styles.iter().find(|t| t.name == "Towns").unwrap();
+        assert_eq!(style.labels.classes.len(), 1, "the class is read");
+        assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", said(&s, mark));
+        let notes: Vec<String> = said(&s, mark).into_iter().filter(|n| n.contains("the style file")).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("1 label class(es) written as a list, their settings past the name not checked"), "{notes:?}");
+    }
+}
+
+/// A style written as a list (name, geometry, renderer, labels, transparency) isn't audited, said
+/// with a count, and doesn't stop the audit of the others: one a later object of its name
+/// replaces says nothing, and the object's losses are said.
+#[test]
+fn a_style_file_with_a_style_written_as_a_list_says_it_and_still_audits_the_others() {
+    let v = style();
+    let listed = json!([v["name"], v["geometry"], v["renderer"], v["labels"], v["transparency"]]);
+    let bad = with(style(), "callout_from", json!("bad"));
+    let (s, mark) = add(&style_file(true, vec![listed.clone(), bad]));
+    assert_eq!(coded(&s, mark, LossCode::DroppedCalloutLine).len(), 1, "{:?}", said(&s, mark));
+    assert!(!said(&s, mark).iter().any(|n| n.contains("written as a list") || n.contains("couldn't be checked")), "{:?}", said(&s, mark));
+    // Added on its own, it is said.
     let (s, mark) = add(&style_file(true, vec![listed]));
-    let style = s.project.styles.iter().find(|t| t.name == "Towns").unwrap();
-    assert_eq!(style.labels.classes.len(), 1, "the class is read");
-    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", said(&s, mark));
-    assert!(!said(&s, mark).iter().any(|n| n.contains("the style file")), "{:?}", said(&s, mark));
+    assert!(s.project.styles.iter().any(|t| t.name == "Towns"));
+    let notes = said(&s, mark);
+    assert!(notes.iter().any(|n| n.contains("1 style(s) written as a list, their label settings not checked")), "{notes:?}");
 }
 
 /// A member a style doesn't hold, which the reader ignores, doesn't stop the audit: its labels'
