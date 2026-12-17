@@ -153,3 +153,70 @@ fn a_style_file_with_an_odd_layer_member_still_says_its_label_losses() {
     assert_eq!(coded(&s, mark, LossCode::DroppedCalloutLine).len(), 1, "{:?}", said(&s, mark));
     assert!(!said(&s, mark).iter().any(|n| n.contains("couldn't be checked")), "{:?}", said(&s, mark));
 }
+
+/// A list-form label class that carries valid moved-label entries must not offset and hide a
+/// dropped moved-label entry in Default (or another audited class).
+#[test]
+fn a_list_form_class_with_moved_labels_does_not_hide_a_dropped_move_in_another_class() {
+    // Positional `LabelClass` up to `moved` (index 43) holding one valid moved label.
+    let listed_with_move = json!([
+        "Extra",
+        true,
+        null,
+        "name",
+        12,
+        [0, 0, 0, 255],
+        false,
+        false,
+        null,
+        null,
+        null,
+        null,
+        "Auto",
+        false,
+        false,
+        null,
+        false,
+        null,
+        null,
+        null,
+        0.0,
+        [0.0, 0.0],
+        null,
+        null,
+        0,
+        "Left",
+        null,
+        0.0,
+        null,
+        false,
+        5,
+        null,
+        false,
+        2.0,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        "Off",
+        {},
+        null,
+        [{"id": 1, "at": [10.0, 20.0]}]
+    ]);
+    let s_bad = with(with(style(), "moved", json!([{"id": 2, "at": [999.0, 999.0]}])), "classes", json!([listed_with_move]));
+    let (s, mark) = add(&style_file(true, vec![s_bad]));
+    let kept = s.project.styles.iter().find(|t| t.name == "Towns").unwrap();
+    assert_eq!(kept.labels.classes.len(), 1);
+    assert_eq!(kept.labels.classes[0].moved.len(), 1, "the list-form class kept its moved label");
+    assert!(kept.labels.default.moved.is_empty(), "Default's out-of-range moved label was dropped");
+    let notes = said(&s, mark);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("1 invalid, duplicate or excess moved-label entry/setting(s) ignored while opening the style file")),
+        "{notes:?}"
+    );
+    assert!(notes.iter().any(|n| n.contains("1 label class(es) written as a list, their settings past the name not checked")), "{notes:?}");
+}

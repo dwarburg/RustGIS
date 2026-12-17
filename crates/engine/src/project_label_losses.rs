@@ -522,8 +522,9 @@ struct ClassLosses {
 }
 
 impl ClassLosses {
-    /// Replays the reader's class rules on one layer's raw labels and adds what they drop or cut.
-    fn add(&mut self, labels: &Labels) {
+    /// Replays the reader's class rules on one layer's raw labels and adds what they drop or cut,
+    /// returning which kept classes were written as lists (empty when none were).
+    fn add(&mut self, labels: &Labels) -> Vec<bool> {
         use rustgis_map::symbology::{DEFAULT_LABEL_CLASS, MAX_LABEL_CLASS_NAME, MAX_LABEL_CLASSES, label_class_name};
         let raw_name = |n: &Option<serde_json::Value>| match n {
             None => DEFAULT_LABEL_CLASS.to_string(),
@@ -543,6 +544,7 @@ impl ClassLosses {
         self.expressions = self.expressions.saturating_add(labels.by.long + usize::from(long_priority(labels.priority.as_ref())));
         self.listed = self.listed.saturating_add(labels.by.listed);
         let mut kept: Vec<String> = Vec::new();
+        let mut listed = Vec::new();
         for class in &labels.classes {
             if kept.len() >= MAX_LABEL_CLASSES {
                 self.excess = self.excess.saturating_add(1);
@@ -558,18 +560,28 @@ impl ClassLosses {
                 self.expressions = self.expressions.saturating_add(class.by.long + usize::from(long_priority(class.priority.as_ref())));
                 self.listed = self.listed.saturating_add(class.by.listed);
                 kept.push(name);
+                if class.listed {
+                    listed.resize(kept.len(), false);
+                    if let Some(slot) = listed.last_mut() {
+                        *slot = true;
+                    }
+                }
             }
         }
+        listed
     }
 }
 
-/// The raw and retained feature layers Import Styles takes, matched by id (and by name when a
-/// hand-written file has none): normalization may reorder layers and names need not be unique.
-fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) -> Vec<(&'a Layer, &'a rustgis_map::Layer)> {
+/// Match each layer in `retained` to its raw entry by id and name (and, with `fallback`, the next
+/// free raw entry), so normalization reordering a group's layers keeps each raw layer paired with
+/// its read labels.
+fn pair_layers<'a>(
+    raw: &'a [Layer],
+    retained: impl Iterator<Item = &'a rustgis_map::Layer>,
+    fallback: bool,
+) -> Vec<(&'a Layer, &'a rustgis_map::Layer)> {
     let mut used = vec![false; raw.len()];
     retained
-        .iter()
-        .filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None)
         .filter_map(|l| {
             // Each raw layer is taken once: a hand-edited file may repeat an id, so the id with
             // the name comes first, then the id alone, then the name alone.
@@ -579,13 +591,20 @@ fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) ->
                 .filter(free)
                 .find(|&i| raw.get(i).is_some_and(|r| id(r) && r.name == l.name))
                 .or_else(|| (0..raw.len()).filter(free).find(|&i| raw.get(i).is_some_and(id)))
-                .or_else(|| (0..raw.len()).filter(free).find(|&i| raw.get(i).is_some_and(|r| r.name == l.name)))?;
+                .or_else(|| (0..raw.len()).filter(free).find(|&i| raw.get(i).is_some_and(|r| r.name == l.name)))
+                .or_else(|| fallback.then(|| (0..raw.len()).find(free)).flatten())?;
             if let Some(u) = used.get_mut(found) {
                 *u = true;
             }
             Some((raw.get(found)?, l))
         })
         .collect()
+}
+
+/// The raw and retained feature layers Import Styles takes, matched by id (and by name when a
+/// hand-written file has none): normalization may reorder layers and names need not be unique.
+fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) -> Vec<(&'a Layer, &'a rustgis_map::Layer)> {
+    pair_layers(raw, retained.iter().filter(|l| !l.is_raster() && l.geometry_type() != rustgis_data::GeometryType::None), false)
 }
 
 /// Count what the raw layers hold against what the read labels kept; one notice per kind, each
@@ -605,10 +624,12 @@ fn count<'a>(
     // Classes written as lists, whose settings past the name aren't checked.
     let mut listed = 0usize;
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
+    let mut retained_moves = 0usize;
+    let mut retained = retained;
     for layer in raw {
         diagrams = diagrams.plus(layer.diagram);
         let labels = &layer.labels;
-        classes.add(labels);
+        let listed_classes = classes.add(labels);
         moves = moves.saturating_add(labels.moved.0);
         callouts = callouts.saturating_add(usize::from(adjusted_callout(labels.callout.as_ref())));
         callout_lines = callout_lines.saturating_add(usize::from(dropped_callout_from(labels.callout_from.as_ref())));
@@ -646,9 +667,21 @@ fn count<'a>(
             guides = guides.saturating_add(usize::from(dropped_guide(class.guide.as_ref())));
             stretches = stretches.saturating_add(usize::from(adjusted_stretch(class.stretch.as_ref())));
         }
+        // Leave out list-form classes' retained moves too, since their raw moves aren't read:
+        // otherwise their kept entries would offset a real drop in an audited class.
+        if let Some(kept_labels) = retained.next() {
+            retained_moves = retained_moves.saturating_add(kept_labels.default.moved.len());
+            for (i, c) in kept_labels.classes.iter().take(rustgis_map::symbology::MAX_LABEL_CLASSES).enumerate() {
+                if !listed_classes.get(i).copied().unwrap_or(false) {
+                    retained_moves = retained_moves.saturating_add(c.moved.len());
+                }
+            }
+        }
     }
-    let retained = retained.flat_map(|labels| labels.in_order()).map(|c| c.moved.len()).fold(0usize, usize::saturating_add);
-    let dropped = moves.saturating_sub(retained);
+    for kept_labels in retained {
+        retained_moves = retained_moves.saturating_add(kept_labels.in_order().map(|c| c.moved.len()).fold(0usize, usize::saturating_add));
+    }
+    let dropped = moves.saturating_sub(retained_moves);
     let mut messages = Vec::new();
     if dropped > 0 {
         messages.push(format!("{name}: {dropped} invalid, duplicate or excess moved-label entry/setting(s) ignored while opening {what}"));
@@ -1102,22 +1135,30 @@ pub(super) fn notices_for_maps(
         return Ok(notices);
     }
     if maps_only {
-        let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);
-        let retained = project.maps.iter().flat_map(|m| &m.layers).map(|l| &l.labels);
+        let pairs: Vec<(&Layer, &rustgis_map::Layer)> = file
+            .maps
+            .iter()
+            .take(project.maps.len())
+            .zip(project.maps.iter())
+            .flat_map(|(raw_map, map)| pair_layers(&raw_map.layers, map.layers.iter(), true))
+            .collect();
+        let raw = pairs.iter().map(|(raw, _)| *raw);
+        let retained = pairs.iter().map(|(_, l)| &l.labels);
         let mut notices = count(raw, retained, &project.name, "the imported maps");
         notices.extend(as_notices(refused_reference_scales(file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers))));
         notices.extend(as_notices(hidden(project.maps.iter().flat_map(|m| &m.layers))));
         notices.extend(as_notices(unfollowed_guides(project.maps.iter())));
         return Ok(notices);
     }
-    let raw = file.maps.iter().chain(file.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers).chain(file.styles.iter());
-    let retained = project
+    let pairs: Vec<(&Layer, &rustgis_map::Layer)> = file
         .maps
         .iter()
-        .chain(project.offline_areas.iter().map(|a| &a.data))
-        .flat_map(|m| &m.layers)
-        .map(|l| &l.labels)
-        .chain(project.styles.iter().map(|s| &s.labels));
+        .zip(project.maps.iter())
+        .chain(file.offline_areas.iter().map(|a| &a.data).zip(project.offline_areas.iter().map(|a| &a.data)))
+        .flat_map(|(raw_map, map)| pair_layers(&raw_map.layers, map.layers.iter(), true))
+        .collect();
+    let raw = pairs.iter().map(|(raw, _)| *raw).chain(file.styles.iter());
+    let retained = pairs.iter().map(|(_, l)| &l.labels).chain(project.styles.iter().map(|s| &s.labels));
     let mut notices = count(raw, retained, &project.name, "the project");
     notices.extend(as_notices(refused_reference_scales(
         file.maps.iter().chain(file.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers),
@@ -1265,8 +1306,8 @@ pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bo
 
 /// The same audit for a style file (`style.add`), its styles a bare list or under `styles`, as
 /// a project's own `styles` are audited (#4706): only the styles `added` marks, in the file's
-/// order, as `styles` are; `name` names the notices. Unreadable label settings give no notice:
-/// the styles themselves were read, so their labels were too.
+/// order, as `styles` are; `name` names the notices. If the audit still can't read the file, it
+/// says the label settings couldn't be checked.
 pub(crate) fn style_file_notices(text: &str, styles: &[crate::project::StyleItem], added: &[bool], name: &str) -> Vec<ReadNotice> {
     /// A style as the audit reads it: its labels alone, from a style written as an object. A style
     /// holds no layer members, and the reader ignores any a file has, so the audit doesn't read
