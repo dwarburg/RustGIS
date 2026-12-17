@@ -496,7 +496,9 @@ Each layer keeps its look:
   paletted as Unique Values, multiband colour as RGB and hillshade as Shaded Relief; with the
   contrast enhancement's bounds as the stretch (following the view when QGIS works them out from
   the canvas), brightness, contrast and gamma, bilinear resampling, and the values its
-  transparency, clipping and no-data settings hide as the raster's mask.
+  transparency, clipping and no-data settings hide as the raster's mask. One of these numbers past
+  what RustGIS takes is drawn as the nearest it does, noted with the loss code
+  [`changed.repaired`](loss-codes.md#changed.repaired).
 - **Labels**: simple and rule-based, each rule a label class whose SQL clause is its filter and
   its parents' (an else rule's: none of its siblings'), with the text's field, size, colour,
   bold, italic and letter spacing, its font family (drawn in it where it is installed, else in
@@ -762,7 +764,9 @@ Tab, Enter, Space and arrow key bindings can override their usual keyboard navig
 Click a displayed key to remove it, **Reset {key}** (for example, **Reset Ctrl+T**) to restore a default key, or **Reset All** to restore
 all defaults. These changes are saved as a user preference on this device. Copy, Cut and Paste stay
 fixed. While typing, shortcuts without Ctrl/⌘ are paused, including Shift and Alt combinations. During
-first-person navigation, unmodified shortcuts are paused except Escape, Home and Delete. Browsers may
+first-person navigation, unmodified shortcuts are paused, except Escape, Home and Delete, while the
+map has the keys, and W A S D Q E walk the map only then; in a layout, the attribute table and the
+Layers pane they work as usual. Browsers may
 reserve some shortcuts. In Command Search, right-click a command and choose **Keyboard Shortcuts**
 to open it in the editor. If saved preferences are unreadable or exceed the supported limits, the
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
@@ -874,7 +878,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
           step replays on that layer whichever is selected then; where two layers share a name it
           replays on the first, so rename one first (the recording says so). A command holding a password, key or token (a database
           connection, a signed address) isn't recorded, nor is data added from a download, which is
-          kept for the session only. A plain `key` parameter that doesn't read as an access key (a
+          kept for the session only, nor are Paste Symbology and Paste Layers, which use what was
+          copied in the session. A plain `key` parameter that doesn't read as an access key (a
           field or a lookup key, say) is recorded, and the recording warns that it might be one:
           delete that step before sharing the task if it is.
     - **Edit Steps** gives each step ▲ ▼ to reorder it, **Edit** for its title and instructions, and
@@ -889,13 +894,17 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Thumbnails** for the project and for each map, from the view or an image.
 - **Animation**: add keyframes (views), play them, and export the moves as a zip of PNG frames
   on desktop (the path must end in `.zip`). Each frame is 640 × 400 pixels; `animation.export`'s `width` (64 to 1920) and
-  `height` (64 to 1080) each change one side, the other keeping its default. A frame shows the map
+  `height` (64 to 1080) each change one side, the other keeping its default, and `fps` (1 to 30, 10 by default) sets the frames a second. A value outside its range, or one that isn't a number, is refused, naming the range. A frame shows the map
   view at its current size, at each keyframe's centre, scale, bearing and pitch, fitted into the frame as an
   exported map is: a frame of another shape shows more ground on both sides of one axis, and a
   frame smaller than the view is drawn at a smaller scale, which layer and label scale ranges
   follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
   view already zoomed out near the farthest shows only the middle of the view, cut on one side
-  or both, which the export says, and a frame larger than a view at the closest zoom shows more ground round it.
+  or both, which the export says (`dropped.view-extent`), as Export Map, Export Orbit and the time animation do for theirs, and a frame larger than a view at the closest zoom shows more ground round it. A frame whose centre the map's projection can't place, such as one on the way to a keyframe outside a UTM zone, ends the export with an error naming the keyframes it falls between; nothing is written.
+  The frames are drawn from a copy of the map made as the export starts. In the desktop app **Export** draws them
+  in the background, so the window stays free: the status bar shows the export, how far it has come
+  and **Cancel**, which stops it between frames and writes nothing, so a file already at that path
+  stays as it was. From a script or the command line the command runs to its end before it answers.
   Between two keyframes the view turns the short way round (from 350° to 10° it turns 20°
   through north) and tilts as smoothly as it moves. A keyframe added before RustGIS kept bearing
   and pitch follows the view's own as it is when the animation plays or is exported. A project
@@ -937,14 +946,21 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       back), `time.fields` (a layer's date fields) and `time.unbind`:
       `rustgis-cli run --cmd 'layer.addData={"path":"quakes.csv"}' --cmd 'time.bind={"layer":"quakes","unit":"year","show":"cumulative"}' --cmd 'time.goTo={"date":"2018"}'`.
     - **Export** on desktop writes the steps as an animated GIF (`time.export` also writes a zip of PNG
-      frames). The slider, its window and the bindings are saved with the project; the off button
-      turns it off and every feature shows again.
+      frames). Its `width` (64 to 1920, 640 by default), `height` (64 to 1080, 400 by default) and
+      `speed` (16 to 60000 milliseconds a frame, the slider's by default) are refused outside their
+      ranges, or when they aren't numbers. The slider, its window and the bindings are saved with
+      the project; the off button turns it off and every feature shows again.
 - **Time Series**: a Zarr variable's values through time at points clicked on the map, as lines on
   one chart; see [Zarr stores](data.md#zarr-stores).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
   raster's edge, or across a line (a cross section), with gain, loss and a chart. Move the pointer
   along the chart to read the distance and elevation there and see that place marked on the map; a
-  place with no elevation reads *no data*.
+  place with no elevation, off the raster or on no-data, reads *no data*, and a notice
+  ([`dropped.calculation-result`](loss-codes.md#dropped.calculation-result)) counts the points
+  without one. On a raster read in place from a file, the pane's profiles
+  read the overview the layer holds, and a notice
+  ([`approximated.overview`](loss-codes.md#approximated.overview)) says so; run through
+  `rustgis-cli mcp` (not attached to the app) or a script outside the app, `profile.*` reads the part of the file under the line.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
   **Chart this layer…** on a layer's card offers **Bar** and **Scatter**. For a scatter plot,
   choose numeric X and Y fields. Each feature with two finite values adds one point, including
