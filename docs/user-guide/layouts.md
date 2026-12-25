@@ -1805,6 +1805,12 @@ how many pages did, and which. On a map in another coordinate system than the in
 more than 20,000 places, or with places the map can't convert, is fitted to the box round it,
 with more room round it than its margin, said with [`approximated.series-fit`](loss-codes.md#approximated.series-fit).
 
+RustGIS 0.12 and earlier added a further 10% round the feature on top of `margin`. A series saved
+by one of them keeps its number, so its pages draw about 10% tighter from the next page step,
+refresh or export of every page, and those versions draw a series saved now about 10% looser. To
+keep the earlier room, run `layout.series` again with a larger margin: `0.16` for the earlier
+`0.1`, or `0.05` for `0`.
+
 For a locator, add a second map frame and pan/zoom it to the whole study area. Select that
 locator frame, then **Publish › Map Frames › Extent Indicator** and choose the main frame.
 The locator outlines the main frame's changing extent as the series turns its pages.
