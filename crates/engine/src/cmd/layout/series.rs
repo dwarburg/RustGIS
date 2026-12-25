@@ -1,6 +1,7 @@
 //! Map series.
 
 use super::*;
+use crate::notice_text::NoticeText;
 use rustgis_data::loss::LossCode;
 
 /// Said for a step that leaves the frame where it was (`changed.series-frame`), counted, so steps
@@ -24,16 +25,22 @@ const NAMED_PAGES: usize = 10;
 
 /// `pages` (0-based) as a notice names them, numbered from 1: "page 3", "pages 3, 7 and 12", or
 /// the first [`NAMED_PAGES`] and how many more.
-fn page_list(pages: &[usize]) -> String {
+fn page_list(pages: &[usize]) -> NoticeText {
     let named: Vec<String> = pages.iter().take(NAMED_PAGES).map(|p| p.saturating_add(1).to_string()).collect();
     let more = pages.len().saturating_sub(NAMED_PAGES);
-    match (named.as_slice(), more) {
-        ([one], 0) => format!("page {one}"),
-        (list, 0) => match list.split_last() {
-            Some((last, rest)) => format!("pages {} and {last}", rest.join(", ")),
-            None => String::new(),
-        },
-        (list, more) => format!("pages {} and {more} more", list.join(", ")),
+    // The numbers are data; the words round them are templates a front end translates.
+    if more > 0 {
+        return NoticeText::format(
+            "pages {list} and {count} more",
+            [("list", named.join(", ").into()), ("count", more.to_string().into())],
+        );
+    }
+    match named.split_last() {
+        Some((only, [])) => NoticeText::format("page {page}", [("page", only.clone().into())]),
+        Some((last, rest)) => {
+            NoticeText::format("pages {list} and {last}", [("list", rest.join(", ").into()), ("last", last.clone().into())])
+        }
+        None => String::new().into(),
     }
 }
 
@@ -156,10 +163,7 @@ pub(in crate::cmd::layout) fn say_series_fits(s: &mut Session, fits: &SeriesFits
         (LossCode::ApproximatedSeriesFit, SERIES_FIT_BOXED_PAGES, &fits.boxed),
     ] {
         if !pages.is_empty() {
-            let text = crate::notice_text::NoticeText::format(
-                template,
-                [("n", pages.len().to_string().into()), ("pages", page_list(pages).into())],
-            );
+            let text = NoticeText::format(template, [("n", pages.len().to_string().into()), ("pages", page_list(pages))]);
             s.notify_loss(code, text);
         }
     }
@@ -229,9 +233,9 @@ mod page_list_tests {
     /// how many more.
     #[test]
     fn a_notice_names_its_pages_from_one_and_counts_past_ten() {
-        assert_eq!(page_list(&[2]), "page 3");
-        assert_eq!(page_list(&[0, 6, 11]), "pages 1, 7 and 12");
+        assert_eq!(page_list(&[2]).english(), "page 3");
+        assert_eq!(page_list(&[0, 6, 11]).english(), "pages 1, 7 and 12");
         let many: Vec<usize> = (0..13).collect();
-        assert_eq!(page_list(&many), "pages 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 3 more");
+        assert_eq!(page_list(&many).english(), "pages 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 3 more");
     }
 }

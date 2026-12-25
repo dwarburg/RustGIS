@@ -576,10 +576,10 @@ pub fn series_extent(e: &rustgis_geom::Extent, margin: f64) -> rustgis_geom::Ext
 /// ([`crate::projection::Flat::held`]), with `margin` of its width and height on each side, so a
 /// margin of 0 fits the feature edge to edge. Of a feature partly past what the map's projection
 /// shows (beyond an orthographic map's horizon), the part it shows; of one with places that
-/// can't be given in longitude/latitude, or none the map shows, the box round its places in
-/// longitude/latitude drawn on the map. A lone point, which has no size to take a margin of, gets
-/// 0.01° round it ([`series_extent`]). Empty for a feature without geometry, or none the map can
-/// place.
+/// can't be given in longitude/latitude, the box round the places that can, drawn on the map. A
+/// lone point, which has no size to take a margin of, gets 0.01° round it ([`series_extent`]).
+/// Empty for a feature without geometry, or one none of whose places the map shows, so the frame
+/// stays.
 ///
 /// A page step runs on the UI thread (`layout.seriesPage`), so what converts places here is
 /// bounded. It reads the feature's places in the layer's own system without converting them, to
