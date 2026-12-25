@@ -9,8 +9,11 @@
 //! them. In a run in a projected system's own plane ([`crate::convert::Plane::Own`], #2032 C2e-3),
 //! they are found there and measured straight, in the system's unit times its length.
 
-use rustgis_data::{Coord, Dataset, FieldType, Geometry, Value};
-use rustgis_geom::{Aeqd, Extent, WGS84_MIN_RADIUS_M, geodesic_interpolate, wgs84_distance_m, wgs84_ring_perimeter_area_m2, wgs84_step_m};
+use rustgis_data::{Coord, Dataset, FieldType, Geometry, Value, ValueRef};
+use rustgis_geom::body::EARTH;
+use rustgis_geom::{
+    Aeqd, EARTH_RADIUS_M, Extent, WGS84_MIN_RADIUS_M, geodesic_interpolate, wgs84_distance_m, wgs84_ring_perimeter_area_m2, wgs84_step_m,
+};
 use serde_json::Value as Json;
 
 /// Whether a coordinate is a place on the Earth in lon/lat: finite, with a latitude of ±90° at most
@@ -203,6 +206,64 @@ pub fn may_be_within(a: &Extent, b: &Extent, metres: f64) -> bool {
     dlon.is_none_or(|dlon| lon_gap(a, b) <= dlon)
 }
 
+/// The widest and highest box (degrees) around two features [`farther_than`] judges, and how far
+/// from the equator: a town, a state or a mid-sized country, nowhere near half the globe or a pole.
+const JUDGED_BOX_DEG: f64 = 20.0;
+const JUDGED_LAT_DEG: f64 = 85.0;
+
+/// Whether two features, every coordinate of theirs a number and within the lon/lat extents `a` and
+/// `b`, are surely farther apart than `metres` as [`distance_m`] measures, by their gaps in
+/// latitude and longitude taken together. ([`may_be_within`] takes each alone: a feature off to the
+/// north-east is farther than either gap.) `false` when unsure.
+///
+/// Only pairs in one box of [`JUDGED_BOX_DEG`] a side are judged, between 180°W and 180°E and
+/// within [`JUDGED_LAT_DEG`] of the equator, as written; any other is unsure, and so is one in a
+/// projected system's own plane, where [`may_be_within`] takes the gaps together already.
+///
+/// Along a path on the ellipsoid the meridian's radius of curvature M(φ) and the parallel's N(φ)
+/// both grow away from the equator. A path from `a` no longer than `metres` stays poleward of some
+/// latitude φ₀, so it is at least M(φ₀) times as long as its image on a unit sphere whose
+/// longitudes are stretched by N(φ₀)/M(φ₀), and that is at least the great circle between the
+/// image's ends. The haversine of two extents' gaps, with the smaller cosine of each, is no more
+/// than that of any two of their points.
+///
+/// Edges are measured straight in an azimuthal plane, where they bulge out of their extent. The
+/// plane is centered midway between a point of each feature. No two points of the box are more than
+/// 28.3° apart, so the center is within 30° of every vertex, a found point's own bulge included: a
+/// cap that small holds the great circle between any two of its points. There the bulge is at most
+/// about a ninth of R·(width² + height²), in radians, and nine times that is allowed.
+pub fn farther_than(a: &Extent, b: &Extent, metres: f64) -> bool {
+    let dlat = (b.min_y - a.max_y).max(a.min_y - b.max_y).max(0.0).to_radians();
+    let dlon = (b.min_x - a.max_x).max(a.min_x - b.max_x).max(0.0).to_radians();
+    if (dlat <= 0.0 && dlon <= 0.0) || crate::convert::plane() == crate::convert::Plane::Own {
+        return false;
+    }
+    let both = a.union(b);
+    if both.width().max(both.height()) > JUDGED_BOX_DEG
+        || both.min_x < -180.0
+        || both.max_x > 180.0
+        || both.min_y < -JUDGED_LAT_DEG
+        || both.max_y > JUDGED_LAT_DEG
+    {
+        return false;
+    }
+    let bulge = |e: &Extent| (e.width().to_radians().powi(2) + e.height().to_radians().powi(2)) * EARTH_RADIUS_M;
+    // With `spread`'s slack for rounding.
+    let reach = metres.max(0.0) * (1.0 + 1e-9) + 1e-3 + bulge(a) + bulge(b);
+    let equatorward = a.min_y.max(-a.max_y).max(0.0).to_radians();
+    let lat0 = (equatorward - reach / WGS84_MIN_RADIUS_M).max(0.0);
+    let e2 = EARTH.e2();
+    let w = 1.0 - e2 * lat0.sin().powi(2);
+    let (radius, stretch) = (EARTH.a * (1.0 - e2) / (w * w.sqrt()), w / (1.0 - e2));
+    let angle = reach / radius;
+    if angle >= std::f64::consts::PI {
+        return false;
+    }
+    let poleward = |e: &Extent| e.min_y.abs().max(e.max_y.abs()).to_radians();
+    let h = (dlat / 2.0).sin().powi(2) + poleward(a).cos() * poleward(b).cos() * (dlon * stretch / 2.0).sin().powi(2);
+    h > (angle / 2.0).sin().powi(2)
+}
+
 /// The lon/lat extent that holds every point within `metres` of `ext`, for looking features up in
 /// an index. `None` when that reaches a pole or crosses the antimeridian, where only looking at
 /// every feature is sure to find them.
@@ -325,21 +386,22 @@ impl Merge {
     /// compare whole numbers exactly, past 2^53 too, where their decimals
     /// can be equal; a `mean` of whole numbers is worked out from their exact sum, and said to be
     /// rounded when it is a whole number a decimal can't hold.
-    pub fn apply(&self, ty: FieldType, values: &[&Value]) -> (Value, Lost) {
-        let present = || values.iter().copied().filter(|v| !matches!(v, Value::Null));
-        let numbers: Vec<f64> = present().filter_map(Value::as_f64).collect();
+    pub fn apply<'v, V: Into<ValueRef<'v>> + Copy>(&self, ty: FieldType, values: &[V]) -> (Value, Lost) {
+        let view = |v: &V| -> ValueRef<'v> { (*v).into() };
+        let present = || values.iter().map(view).filter(|v| !v.is_null());
+        let numbers: Vec<f64> = present().filter_map(ValueRef::as_f64).collect();
         // The numbers no decimal holds, which `numbers` leaves out.
-        let unread = present().filter(|v| is_number(v)).count().saturating_sub(numbers.len());
+        let unread = present().filter(|v| is_number(*v)).count().saturating_sub(numbers.len());
         let mut lost = Lost::default();
         let value = match self.rule {
-            Rule::First => values.first().map(|v| (*v).clone()).unwrap_or(Value::Null),
-            Rule::Last => values.last().map(|v| (*v).clone()).unwrap_or(Value::Null),
+            Rule::First => values.first().map_or(Value::Null, |v| view(v).to_value()),
+            Rule::Last => values.last().map_or(Value::Null, |v| view(v).to_value()),
             Rule::Count => Value::Int(i64::try_from(present().count()).unwrap_or(i64::MAX)),
-            Rule::Join => Value::Text(present().map(ToString::to_string).collect::<Vec<_>>().join(&self.delimiter)),
+            Rule::Join => Value::Text(present().map(|v| v.to_string()).collect::<Vec<_>>().join(&self.delimiter)),
             Rule::Sum if ty == FieldType::Integer => {
                 // A number that isn't a whole number within the 64-bit range can't be added to the
                 // field's sum: it is left out, and counted. Text that isn't a number is no value.
-                let numeric = || present().filter(|v| is_number(v));
+                let numeric = || present().filter(|v| is_number(*v));
                 let ints: Vec<i64> = numeric().filter_map(whole_number).collect();
                 lost.left_out = numeric().count().saturating_sub(ints.len());
                 // The exact total, checked once: a running total may pass the range and come back.
@@ -384,7 +446,7 @@ impl Merge {
             }
             Rule::Min | Rule::Max => {
                 // Numbers by value, exactly, text by its characters.
-                let cmp = |a: &Value, b: &Value| match (number(a), number(b)) {
+                let cmp = |a: ValueRef<'_>, b: ValueRef<'_>| match (number(a), number(b)) {
                     (Some(x), Some(y)) if ty.is_numeric() => crate::stats::cmp_number(&x, &y),
                     _ => a.to_string().cmp(&b.to_string()),
                 };
@@ -395,14 +457,14 @@ impl Merge {
                 let candidates = present().filter(|v| !ty.is_numeric() || v.as_f64().is_some());
                 let best = if self.rule == Rule::Max {
                     // The first of equal values, as `min_by` keeps.
-                    candidates.fold(None, |best: Option<&Value>, v| match best {
+                    candidates.fold(None, |best: Option<ValueRef<'_>>, v| match best {
                         Some(b) if cmp(v, b).is_le() => Some(b),
                         _ => Some(v),
                     })
                 } else {
-                    candidates.min_by(|a, b| cmp(a, b))
+                    candidates.min_by(|a, b| cmp(*a, *b))
                 };
-                best.cloned().unwrap_or(Value::Null)
+                best.map_or(Value::Null, ValueRef::to_value)
             }
         };
         (value, lost)
@@ -425,12 +487,12 @@ pub struct Lost {
 /// A value as the whole number it holds exactly: an integer, true or false, a decimal with no
 /// fraction within the i64 range, or text written as one in any form a number is ("12", "12.0",
 /// "1.2e1"), read from its digits. A number past the i64 range isn't one.
-fn whole_number(v: &Value) -> Option<i64> {
+fn whole_number(v: ValueRef<'_>) -> Option<i64> {
     // 2^63: i64::MIN is exactly a float; i64::MAX rounds up to 2^63, which is out of range.
     const TWO_63: f64 = 9_223_372_036_854_775_808.0;
     match v {
-        Value::Int(i) => Some(*i),
-        Value::Text(t) => crate::stats::text_i64(t),
+        ValueRef::Int(i) => Some(i),
+        ValueRef::Text(t) => crate::stats::text_i64(t),
         _ => v.as_f64().filter(|f| f.fract() == 0.0 && (-TWO_63..TWO_63).contains(f)).map(|f| f as i64),
     }
 }
@@ -438,20 +500,20 @@ fn whole_number(v: &Value) -> Option<i64> {
 /// Whether a value is a number: one a decimal holds, an infinite decimal, or text written as a
 /// number too large for any ("1e309"). Not a number (NaN), and text that isn't one, "inf" included,
 /// aren't.
-fn is_number(v: &Value) -> bool {
+fn is_number(v: ValueRef<'_>) -> bool {
     v.as_f64().is_some()
-        || matches!(v, Value::Float(f) if f.is_infinite())
-        || matches!(v, Value::Text(t) if t.bytes().any(|b| b.is_ascii_digit()) && t.trim().parse::<f64>().is_ok_and(f64::is_infinite))
+        || matches!(v, ValueRef::Float(f) if f.is_infinite())
+        || matches!(v, ValueRef::Text(t) if t.bytes().any(|b| b.is_ascii_digit()) && t.trim().parse::<f64>().is_ok_and(f64::is_infinite))
 }
 
 /// A value as a number to compare exactly: a whole number as an integer (text written as one too,
 /// read from its digits), any other number as a decimal. None for a value that isn't a number.
-fn number(v: &Value) -> Option<Value> {
+fn number(v: ValueRef<'_>) -> Option<Value> {
     match v {
-        Value::Int(_) | Value::Float(_) => Some(v.clone()),
-        Value::Bool(b) => Some(Value::Int(i64::from(*b))),
-        Value::Text(t) => crate::stats::text_i64(t).map(Value::Int).or_else(|| v.as_f64().map(Value::Float)),
-        Value::Null | Value::Date(_) | Value::DateTime(_) => None,
+        ValueRef::Int(_) | ValueRef::Float(_) => Some(v.to_value()),
+        ValueRef::Bool(b) => Some(Value::Int(i64::from(b))),
+        ValueRef::Text(t) => crate::stats::text_i64(t).map(Value::Int).or_else(|| v.as_f64().map(Value::Float)),
+        ValueRef::Null | ValueRef::Date(_) | ValueRef::DateTime(_) => None,
     }
 }
 
@@ -534,6 +596,48 @@ mod tests {
         assert!(search_box(&ea, 10_000.0).is_some_and(|e| e.max_y >= b.y));
     }
 
+    /// A feature is ruled out only when it is farther than the distance measured to it, wide edges
+    /// that bulge out of their extents included, and never outside the box the test is sure in: past
+    /// 20°, across the antimeridian as written, by a pole, or opposite on the globe. Points in it are
+    /// ruled out within a thousandth of their distance, so the test is worth making.
+    #[test]
+    fn extents_ruled_out_together_are_farther_than_the_distance_measured() {
+        let mut state = 11u64;
+        let mut random = |lo: f64, hi: f64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            lo + (hi - lo) * ((state >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        for (lon, lat) in [(0.0, 0.0), (-100.0, 40.0), (180.0, 65.0), (180.0, -17.0), (30.0, 84.0), (0.0, -89.5)] {
+            for size in [0.0, 0.01, 1.0, 9.0, 18.0] {
+                for _ in 0..60 {
+                    let mut line = || {
+                        let (x, y) = (lon + random(-15.0, 15.0), lat + random(-3.0, 3.0));
+                        let mut end = || Coord::new(x + random(0.0, size), (y + random(0.0, size)).clamp(-90.0, 90.0));
+                        let (p, q) = (end(), end());
+                        // Half of them a turn away, as files hold either side of ±180°.
+                        let turn = if x > 180.0 && random(0.0, 1.0) < 0.5 { 360.0 } else { 0.0 };
+                        Geometry::Line(vec![vec![Coord::new(p.x - turn, p.y), Coord::new(q.x - turn, q.y)]])
+                    };
+                    let (a, b) = (line(), line());
+                    let (ea, eb) = (a.extent(), b.extent());
+                    let d = distance_m(&a, &b).unwrap();
+                    assert!(!farther_than(&ea, &eb, d), "{d} m: {a:?}, {b:?}");
+                    let both = ea.union(&eb);
+                    let judged = both.width().max(both.height()) <= 20.0
+                        && (both.min_x >= -180.0 && both.max_x <= 180.0)
+                        && (both.min_y >= -85.0 && both.max_y <= 85.0);
+                    assert!(judged || !farther_than(&ea, &eb, 0.0), "{a:?}, {b:?}");
+                    let near = 1e-4 * random(-1.0, 1.0);
+                    let opposite = a.map_coords(&|c| Coord::new(c.x - 180.0 + near, near - c.y)).extent();
+                    assert!(!farther_than(&ea, &opposite, 0.0), "{a:?}");
+                    if size == 0.0 && judged && d > 100.0 && d < 100_000.0 {
+                        assert!(farther_than(&ea, &eb, d * 0.999), "{d} m: {a:?}, {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Spatial Join's Largest overlap ranks overlaps by their area or length on the WGS 84
     /// ellipsoid, as the Measure tool measures them. A 1° square on the equator, listed first, and a
     /// band at 60°N that the ellipsoid makes 0.5% larger but the sphere 0.5% smaller: the band
@@ -568,7 +672,7 @@ mod tests {
             let layers = Layers(HashMap::from([("t".to_string(), target), ("zones".to_string(), zones)]));
             let r = crate::run("spatialJoin", &layers, &serde_json::json!({"target": "t", "join": "zones", "match": "Largest overlap"}));
             let Ok(crate::ToolResult { output: Output::Layer(ds), .. }) = r else { panic!("a layer") };
-            ds.field_index("join_zone").map(|i| ds.value(0, i).clone())
+            ds.field_index("join_zone").map(|i| ds.value(0, i).to_value())
         };
         let north = Some(Value::Text("north".into()));
 

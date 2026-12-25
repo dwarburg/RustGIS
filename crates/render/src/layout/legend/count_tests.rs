@@ -127,6 +127,7 @@ const VALUES: [&str; 6] = ["a", "b", "a", "zz", "b", "a"];
 
 static NO_CLASS_LABELS: ClassLabels = ClassLabels::NONE;
 static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
+static NO_PATCHES: rustgis_map::layout::LegendPatches = rustgis_map::layout::LegendPatches::NONE;
 
 fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAsked<'static> {
     static LABELS: BTreeMap<String, String> = BTreeMap::new();
@@ -143,27 +144,33 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         labels: &LABELS,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &[],
+        class_details: None,
+        patches: &NO_PATCHES,
         show_counts,
         sizes: Default::default(),
         patch: (16.0, 9.0),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     }
 }
 
 /// The text of each row of the legend `asked`, or `None` when it can't be read.
 fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
-    asked_rows(map, 1e6, asked, |rows| {
+    asked_rows(map, 1e6, asked, |rows, _| {
         rows.iter()
             .map(|r| match r {
-                LegendRow::Head(n) => n.to_string(),
-                LegendRow::Plain(_, n) => n.to_string(),
-                LegendRow::Class(_, e) => e.label.clone(),
+                LegendRow::Head(n, ..) => n.to_string(),
+                LegendRow::Plain(_, n, _) => n.to_string(),
+                LegendRow::Class(_, e, _) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
+                LegendRow::Heat(..) => "heat".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
+                LegendRow::Heading(h) => format!("# {h}"),
             })
             .collect()
     })
@@ -183,6 +190,27 @@ fn a_streamed_layers_classes_count_the_whole_source() {
     }
 }
 
+/// A bivariate key's shares (#5197) are of the features the layer's definition query keeps, held
+/// whole or read in place.
+#[test]
+fn a_bivariate_keys_classes_count_the_features_the_query_keeps() {
+    for streamed in [false, true] {
+        let mut map = classed(&["1-1", "2-1", "1-1", "zz", "2-2", "1-1"]);
+        let symbol = Symbol::default_for(GeometryType::Point, 0);
+        map.layers[0].renderer = unique(["1-1", "2-1", "1-2", "2-2"].map(String::from).to_vec(), symbol, None);
+        if streamed {
+            in_place(&mut map.layers[0], FILE);
+        }
+        let key = rustgis_map::layout::BivariateKey::new(1, "pts".into());
+        let mut counts = |query: &str| {
+            map.layers[0].definition_query = Some(query.into());
+            counted_classes(&mut map, &key, 1e6, &mut None, &Env::default()).unwrap().unwrap()[..4].to_vec()
+        };
+        assert_eq!(counts("g <> '2-1'"), [3, 0, 0, 1], "streamed {streamed}");
+        assert_eq!(counts("g = 'nothing'"), [0; 4], "streamed {streamed}");
+    }
+}
+
 /// Classes that look alike and share a label are one row, counting the features of all of them
 /// (#3298), on a layer held whole or read in place.
 #[test]
@@ -198,6 +226,16 @@ fn classes_listed_as_one_count_all_their_features() {
         assert_eq!(counted(&mut map, false, false), ["pts", "ab (5)", "<all other values> (1)"], "streamed {streamed}");
         assert_eq!(counted(&mut map, true, false), ["pts", "ab (5)", "c (0)", "<all other values> (1)"], "streamed {streamed}");
     }
+}
+
+/// A layer read in place that holds none of its rows yet is measured with the classes its whole
+/// source counts, as before: only a page's read of its frame leaves out what it doesn't draw (#4495).
+#[test]
+fn a_streamed_layer_holding_no_rows_is_measured_with_its_count() {
+    let mut map = classed(&VALUES);
+    in_place(&mut map.layers[0], FILE);
+    map.layers[0].dataset.features = Vec::new().into();
+    assert_eq!(counted(&mut map, false, false), ["pts", "a (3)", "b (2)", "<all other values> (1)"]);
 }
 
 #[test]
@@ -405,6 +443,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         },
@@ -430,6 +469,9 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            headings: Default::default(),
+            class_details: Default::default(),
+            patches: Default::default(),
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -526,8 +568,8 @@ fn streamed_legends_keep_row_number_across_chunks() {
             "{name}: counted classes",
         );
 
-        let expected_shown = shown_legends(&loaded, 1e6, false, &Env::default());
-        let got_shown = complete_shown_legends(&mut streamed_map, 1e6, false, &[], &mut failed, &Env::default()).unwrap();
+        let expected_shown = shown_legends(&loaded, 1e6, false, &Env::default(), None);
+        let got_shown = complete_shown_legends(&mut streamed_map, 1e6, false, &[], &mut failed, (&Env::default(), None)).unwrap();
         assert_eq!(failed, None, "{name}");
         assert_eq!(
             got_shown.iter().map(|(id, es)| (*id, es.iter().map(|e| &e.label).collect::<Vec<_>>())).collect::<Vec<_>>(),

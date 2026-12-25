@@ -26,12 +26,16 @@ view still fits). Either way the
 export says so.
 
 Every export (a PNG, a GeoTIFF, a map PDF or a layout) warns about a layer it couldn't draw in full,
-such as a raster tile layer whose server has none of the tiles in view. Vector tiles and elevation
-(hillshade and color relief) don't say yet that their server has none; 3D terrain says how many
-elevation tiles it couldn't read and had no coarser tile for (ground with no known height is drawn at 0 m; a lake
-with a level keeps it). A PNG, a
-GeoTIFF, and a map PDF too large to be kept as vectors aren't written at all with a raster read in
-place that couldn't be drawn in full.
+such as a raster tile layer whose server has none of the tiles in view. Vector tiles don't say yet
+that their server has none. A plain raster layer backed by a `raster-dem` source says how many of
+its tiles had no data (a server's "not found" is no data, not a loss) and how many couldn't be read
+([`dropped.raster-tiles`](loss-codes.md#dropped.raster-tiles)). A hillshade or color-relief layer
+says how many of its elevation tiles in view had no data, often over the sea, and are drawn flat (a
+server's "not found" is no data, not a loss), and how many couldn't be read
+([`dropped.relief-tiles`](loss-codes.md#dropped.relief-tiles)); 3D terrain says how many elevation
+tiles it couldn't read and had no coarser tile for (ground with no known height is drawn at 0 m; a
+lake with a level keeps it). A PNG, a GeoTIFF, and a map PDF too large to be kept as vectors aren't
+written at all with a raster read in place that couldn't be drawn in full.
 
 In a GeoTIFF, tiles still on their way when the export stops waiting and streamed layers still
 reading the view leave gaps that would pass for data too, so its export warns about them. The web
@@ -91,7 +95,7 @@ To export a standalone table, such as a Summary Statistics result, right-click i
 choose **Export Table…**, or run **Export Table** from Command Search and pick the table. The dialog offers
 the formats above that can hold it: for a table without geometry, CSV, GeoJSON, GeoPackage and GeoParquet
 (no GeoPackage in the web app, which downloads the file). Scripts and the command line use
-`share.exportTable`.
+`share.exportTable`, which applies the table's definition query and reports how many rows it leaves out.
 
 The browser can't write to a folder, so in the web app a command given a `path` (from the Script
 pane, the Assistant or a plugin) downloads the file under the name the path ends in, once the
@@ -189,8 +193,10 @@ nothing. A name already used is refused when
 adding (with no file there, adding makes a new GeoPackage). Replacing needs a feature or
 attribute table of that name, so a misspelt name changes nothing; tiles, views and other tables
 are never replaced, nor is a table in a related-tables relation. A replaced table's own indexes,
-triggers and column descriptions go with it, and the export names any views or triggers elsewhere
-that use it. The GeoPackage's own triggers don't run while the export writes. A layer read in
+triggers, titles, descriptions, metadata links and extension records go with it, which the export counts
+([`dropped.table-detail`](loss-codes.md#dropped.table-detail)), except the spatial index's triggers
+and those that only keep a stored feature count; it also names any views or triggers
+elsewhere that use the table. The GeoPackage's own triggers don't run while the export writes. A layer read in
 place from the GeoPackage it is exported into is read whole first, rather than a chunk at a
 time, as SQLite can't read and write one file in the same export. Writing into a GeoPackage, as an
 export or as saving a table's edits, is refused while its `-journal` names a super-journal (the
@@ -209,6 +215,8 @@ command's result gives it as `table`:
 rustgis-cli run --data permits.geojson \
   --cmd 'share.exportLayer={"layer":"permits","path":"county.gpkg","mode":"addTable"}'
 ```
+
+To write a layer to a new table of a PostGIS database instead, use `pg.exportLayer`, described under [Exporting a layer to a new PostGIS table](data.md#exporting-a-layer-to-a-new-postgis-table).
 
 Packages and project item files are described under [Project items](data.md#project-items).
 

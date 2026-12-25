@@ -27,13 +27,13 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"name"?: string}"#),
         C::new("graphics.add", "Add Graphic", "Edit › Graphics", add).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r##"{"shape": "point"|"text"|"line"|"curve"|"freehand"|"polygon"|"lasso"|"rectangle"|"circle"|"ellipse"|"picture", "points": [[lon, lat], …] (rectangle, ellipse, picture: two corners; circle: centre and a point on the edge), "layer"?: graphics layer, "text"?: string (dynamic tokens: {map} {scale} {date} {time} {crs} {layers} {center}), "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right" (a text's lines in their block, which stays centred on its point), "letterSpacing"?: points, -5 to 50, "image"?: base64 PNG/JPEG, "path"?: picture file, "frame"?: "mercator" (default: a rectangle a box of longitudes and latitudes, a circle, ellipse or curve round in Web Mercator)|"view" (built in the map's own coordinates as the view faces, as a drag on the map previews it; a picture stays a box of longitudes and latitudes)}"##,
+            r##"{"shape": "point"|"text"|"line"|"curve"|"freehand"|"polygon"|"lasso"|"rectangle"|"circle"|"ellipse"|"picture", "points": [[lon, lat], …] (rectangle, ellipse, picture: two corners; circle: centre and a point on the edge), "layer"?: graphics layer, "text"?: string (dynamic tokens: {map} {scale} {date} {time} {crs} {layers} {center}), "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: points (1/96 inch), "size"?: points (1/96 inch), "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right" (a text's lines in their block, which stays centred on its point), "letterSpacing"?: points, -5 to 50, "image"?: base64 PNG/JPEG, "path"?: picture file, "frame"?: "mercator" (default: a rectangle a box of longitudes and latitudes, a circle, ellipse or curve round in Web Mercator)|"view" (built in the map's own coordinates as the view faces, as a drag on the map previews it; a picture stays a box of longitudes and latitudes)}"##,
         ),
         C::new("graphics.style", "Graphic Style", "Edit › Graphics", style).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::need_selection)
-            .params(r##"{"fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "text"?: string}"##),
+            .params(r##"{"fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: points (1/96 inch), "size"?: points (1/96 inch), "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "text"?: string}"##),
         C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; on the globe and a regional or polar view, longitudes more than half a turn apart are read the short way round; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
+            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; on the globe and a regional or polar view, longitudes more than half a turn apart are read the short way round; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: points (1/96 inch), "size"?: points (1/96 inch)}"##,
         ),
         C::new("graphics.keepTool", "Keep the last tool active", "Edit › Graphics", |s, p| {
             s.keep_tool = b(p, "on").unwrap_or(!s.keep_tool);
@@ -398,7 +398,7 @@ impl TextStyle {
     /// From `italic`, `align` and `letterSpacing`, read and checked as `layout.update` reads a
     /// layout text's, so the same text takes the same values on the map and on the page.
     fn of(p: &Value) -> Result<Self, String> {
-        let (italic, align, spacing) = super::layout::text_style(p, false, TextAlign::Left, 0.0)?;
+        let (italic, (align, _), spacing) = super::layout::text_style(p, false, (TextAlign::Left, None), 0.0)?;
         let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
         Ok(TextStyle {
             italic: given("italic").then_some(italic),
@@ -637,8 +637,11 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         };
         if let Some(written) = in_layer {
             let layer = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-            layer.dataset.features.set_geometry(row, Some(written));
+            // The graphic's own vertices, moved.
+            let mut drops = rustgis_data::ZmDrops::default();
+            layer.dataset.features.move_geometry(row, written, &mut drops);
             layer.touch_geometry();
+            super::edit::say_zm_drops(s, &drops, "Graphics");
         }
         return Ok(answer);
     }
@@ -662,8 +665,11 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
         // Placed in longitude/latitude, written in the layer's own coordinates.
         let g = l.dataset.edit_from_lonlat(g, &held)?;
-        l.dataset.features.set_geometry(row, Some(g));
+        // A point or a text at its one place, placed again.
+        let mut drops = rustgis_data::ZmDrops::default();
+        l.dataset.features.move_geometry(row, g, &mut drops);
         l.touch_geometry();
+        super::edit::say_zm_drops(s, &drops, "Graphics");
         say_clamped(s, clamped, &plane);
         if !styled(p) {
             return Ok(json!({"placed": 1}));

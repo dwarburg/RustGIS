@@ -26,6 +26,9 @@ fn copy_of(s: &Session) -> impl FnOnce() -> (ReadRows, Session) + Send + 'static
     let mut project = s.project.clone();
     for m in &mut project.maps {
         m.detach_reads();
+        for source in m.layers.iter_mut().filter_map(|l| l.source.as_mut()) {
+            source.leave_unsaid();
+        }
     }
     let (extensions, connections, web_logins) = (s.extensions().clone(), s.connections.clone(), s.web_logins.borrowing_open());
     let selections: Vec<(String, String)> =
@@ -95,7 +98,7 @@ fn draw(copy: impl FnOnce() -> (ReadRows, Session), params: &Value) -> Result<Pu
     // What Create answers, then what it and the drawing say as notices.
     let mut warnings: Vec<String> =
         made["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
-    warnings.extend(copy.notices.iter().map(|n| n.text.clone()));
+    warnings.extend(copy.take_said(crate::notice_text::NoticeText::term("The preview")).into_iter().map(|n| n.text));
     Ok(PublicationPreview { pixmap, pending, warnings })
 }
 

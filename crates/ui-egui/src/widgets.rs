@@ -240,6 +240,12 @@ pub(crate) fn focused_at_pass_start(ctx: &egui::Context) -> Option<egui::Id> {
     ctx.data(|d| d.get_temp::<EscapeNote>(escape_key())).and_then(|(now, _)| now)
 }
 
+/// The widget this pass's Escape took the focus from, as [`note_escape`] noted it.
+pub(crate) fn escaped_this_pass(ctx: &egui::Context) -> Option<egui::Id> {
+    let (_, escaped) = ctx.data(|d| d.get_temp::<EscapeNote>(escape_key()))?;
+    escaped.filter(|(_, pass)| *pass == ctx.cumulative_pass_nr()).map(|(id, _)| id)
+}
+
 /// Whether a change of `r` is egui setting the text typed into it before Escape. egui sets it on a
 /// lost focus unless it sees the Escape: a shortcut drawn before the field can take the key on the
 /// Escape's own frame, and egui 0.37 tells a field it lost the focus for two frames, the second
@@ -733,6 +739,27 @@ pub fn big_form_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str,
     show_menu(&resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| menu(ui, app));
 }
 
+/// The `UiStack` tag of a menu that holds several settings.
+const HOLDS_SETTINGS: &str = "rustgis_menu_holds_settings";
+
+/// `menu`, marked as holding several settings, so that [`picked`] leaves it open. For a menu
+/// that clicks inside keep open ([`big_form_menu`], [`big_split_form_menu`]). The mark doesn't
+/// reach a submenu, which starts a `UiStack` of its own, so [`picked`] in one still closes.
+pub(crate) fn holds_settings(menu: impl FnOnce(&mut Ui, &mut RustGisApp)) -> impl FnOnce(&mut Ui, &mut RustGisApp) {
+    move |ui: &mut Ui, app: &mut RustGisApp| {
+        let info = egui::UiStackInfo::default().with_tag(HOLDS_SETTINGS);
+        ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| menu(ui, app));
+    }
+}
+
+/// Closes the menu around `ui` once `response`, a choice in it, is clicked: a pick closes a menu
+/// that sets one thing, and leaves one that [`holds_settings`] open.
+pub(crate) fn picked(ui: &Ui, response: &Response) {
+    if response.clicked() && !ui.stack().iter().any(|s| s.info.tags.contains(HOLDS_SETTINGS)) {
+        ui.close();
+    }
+}
+
 /// A small button that opens a menu.
 pub fn small_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     small_menu_with(ui, app, icon, label, desc, egui::PopupCloseBehavior::CloseOnClick, menu);
@@ -779,63 +806,194 @@ fn small_menu_with(
 }
 
 /// Shows the menu `opener` opens, closed as `close` says. Where the menu was taller than the
-/// window has room for under `opener`, its body scrolls, with a scroll bar beside its rows, so it
-/// opens there with its last rows in reach in a short window or a long language; a menu that fits
-/// is laid out as it always was.
+/// window has room for on the roomier side of `opener`, its body scrolls, with a scroll bar beside
+/// its rows, so it opens there with its last rows in reach in a short window or a long language; a
+/// menu that fits is laid out as it always was.
 pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let ctx = opener.ctx.clone();
-    // Less the menu's frame, above and below, and a gap from the window's edge.
-    let room = (ctx.content_rect().bottom() - opener.rect.bottom() - 24.0).max(120.0);
+    // Less the menu's frame and a gap from the window's edge. egui opens the popup on whichever
+    // side fits, so a button in a bottom bar must lend it the room above rather than the sliver
+    // below the button.
+    let window = ctx.content_rect();
+    let above = opener.rect.top() - window.top();
+    let below = window.bottom() - opener.rect.bottom();
+    let room = (above.max(below) - 24.0).max(120.0);
     // The menu's height last frame.
     let tall = opener.id.with("menu_body_height");
-    let scrolls = ctx.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room);
     // Whether the press under way began on the scroll bar: egui forgets where a press was by the
     // time it reports the click.
     let on_bar = opener.id.with("menu_press_on_bar");
-    let shown = egui::Popup::menu(opener).close_behavior(close).show(|ui| {
+    let bar_area = tall.with("bar_area");
+    let prev_room = tall.with("scroll_room");
+    // A press and release on the scroll bar in one frame would otherwise be closed by egui's
+    // `CloseOnClick` before the body runs; keep the menu open for that frame only.
+    let effective_close = if close == egui::PopupCloseBehavior::CloseOnClick && same_frame_bar_tap(&ctx, bar_area) {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    } else {
+        close
+    };
+    let shown = egui::Popup::menu(opener).close_behavior(effective_close).show(|ui| {
         ui.set_min_width(MENU_MIN_W);
-        if scrolls {
-            // Beside the rows, not floating over them, so a press on it is told from one on a row.
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
-            ctx.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
-            // Shrunk to fit: drawn without the scroll area next frame, not at the next input.
-            if scroll.content_size.y <= room {
-                ctx.request_repaint();
+        scroll_menu_body(ui, opener, tall, on_bar, room, add)
+    });
+    if shown.is_none() {
+        ctx.data_mut(|d| {
+            d.remove::<bool>(on_bar);
+            d.remove::<(Rect, Rect)>(bar_area);
+            d.remove::<f32>(prev_room);
+        });
+    }
+    shown.map(|r| r.inner)
+}
+
+/// A plain button whose menu uses [`show_menu`], so a long list scrolls within the window.
+pub(crate) fn menu_button<R>(
+    ui: &mut Ui,
+    label: impl Into<egui::WidgetText>,
+    close: egui::PopupCloseBehavior,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Response {
+    let opener = ui.button(label);
+    show_menu(&opener, close, add);
+    opener
+}
+
+/// Whether this frame holds a press-and-release tap on the scroll bar area stored in `bar_area`,
+/// with no release from a press elsewhere.
+fn same_frame_bar_tap(ctx: &egui::Context, bar_area: egui::Id) -> bool {
+    let Some((menu, rows)) = ctx.data(|d| d.get_temp::<(Rect, Rect)>(bar_area)) else {
+        return false;
+    };
+    ctx.input(|i| {
+        let mut on_bar = false;
+        let mut tapped_bar = false;
+        let mut other_release = false;
+        for e in &i.events {
+            if let egui::Event::PointerButton { pos, pressed, .. } = e {
+                if *pressed {
+                    on_bar = menu.contains(*pos) && !rows.contains(*pos);
+                } else {
+                    if on_bar {
+                        tapped_bar = true;
+                    } else {
+                        other_release = true;
+                    }
+                    on_bar = false;
+                }
             }
-            // egui closes a menu on a click pressed while it was open, one on its scroll bar
-            // included; it reads that the press was so after drawing the menu. A press on the bar is
-            // forgotten as it is let go, so it only scrolls. Any other click closes the menu, and its
-            // submenus, as egui does. The press let go is settled before a new one this frame.
-            let (rows, menu) = (scroll.inner_rect, ui.min_rect());
-            let (pressed_at, released) = ui.input(|i| {
-                let pressed_at = i.events.iter().find_map(|e| match e {
-                    egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
-                    _ => None,
-                });
-                (pressed_at, i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })))
-            });
-            if released && ctx.data(|d| d.get_temp::<bool>(on_bar)).unwrap_or(false) {
-                let pressed_while_open = egui::Popup::default_response_id(opener).with("press_started_while_open");
-                ctx.data_mut(|d| d.remove::<bool>(pressed_while_open));
-            }
-            if let Some(at) = pressed_at {
-                ctx.data_mut(|d| d.insert_temp(on_bar, menu.contains(at) && !rows.contains(at)));
-            }
-            return scroll.inner;
         }
+        tapped_bar && !other_release
+    })
+}
+
+/// Scrolls a focused row inside `ui`'s scroll area into view when focus just arrived or when the
+/// viewport started scrolling or shrank (`reveal_retained`). Avoids forcing the scroll offset on
+/// ordinary frames so wheel and scroll bar input keep working.
+fn reveal_focused_row(ui: &mut Ui, reveal_retained: bool) {
+    if let Some(focused) = ui.ctx().memory(|m| m.focused())
+        && let Some(r) = ui.ctx().read_response(focused)
+        && (r.gained_focus() || reveal_retained)
+        && ui.min_rect().contains_rect(r.rect)
+        && !ui.clip_rect().contains_rect(r.rect)
+    {
+        ui.scroll_to_rect(r.rect, None);
+    }
+}
+
+/// Draws `add` as the body of `opener`'s popup: plain while it fits in `room`, scrolled within
+/// `room` once it was taller last frame.
+fn scroll_menu_body<R>(ui: &mut Ui, opener: &Response, tall: egui::Id, on_bar: egui::Id, room: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let ctx = ui.ctx().clone();
+    let rows_id = opener.id.with("menu_body_rows");
+    let bar_area = tall.with("bar_area");
+    let prev_room = tall.with("scroll_room");
+    let scrolls = ctx.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room);
+    if !scrolls {
+        ctx.data_mut(|d| {
+            d.remove::<bool>(on_bar);
+            d.remove::<(Rect, Rect)>(bar_area);
+            d.remove::<f32>(prev_room);
+        });
         let top = ui.cursor().min.y;
-        let inner = add(ui);
+        let inner = ui.scope_builder(egui::UiBuilder::new().scope_id(rows_id), add).inner;
         let height = ui.min_rect().max.y - top;
         ctx.data_mut(|d| d.insert_temp(tall, height));
         // Grown past the room: scrolls from the next frame, not the next input.
         if height > room {
             ctx.request_repaint();
         }
+        return inner;
+    }
+    let reveal_retained = ctx.data(|d| d.get_temp::<f32>(prev_room)).is_none_or(|prev| room < prev);
+    // Beside the rows, not floating over them, so a press on it is told from one on a row.
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+        let inner = ui.scope_builder(egui::UiBuilder::new().scope_id(rows_id), add).inner;
+        reveal_focused_row(ui, reveal_retained);
         inner
     });
+    ctx.data_mut(|d| {
+        d.insert_temp(tall, scroll.content_size.y);
+        d.insert_temp(prev_room, room);
+    });
+    // Shrunk to fit: drawn without the scroll area next frame, not at the next input.
+    if scroll.content_size.y <= room {
+        ctx.request_repaint();
+    }
+    // egui closes a menu on a click pressed while it was open, one on its scroll bar
+    // included; it reads that the press was so after drawing the menu. A press on the bar is
+    // forgotten as it is let go, so it only scrolls. Any other click closes the menu, and its
+    // submenus, as egui does. Events are walked in order so a same-frame press and release settle
+    // cleanly without leaving `on_bar` armed.
+    let (rows, menu) = (scroll.inner_rect, ui.min_rect());
+    ctx.data_mut(|d| d.insert_temp(bar_area, (menu, rows)));
+    let mut started_on_bar = ctx.data(|d| d.get_temp::<bool>(on_bar)).unwrap_or(false);
+    let mut clear_press = false;
+    ui.input(|i| {
+        for e in &i.events {
+            if let egui::Event::PointerButton { pos, pressed, .. } = e {
+                if *pressed {
+                    started_on_bar = menu.contains(*pos) && !rows.contains(*pos);
+                } else {
+                    if started_on_bar {
+                        clear_press = true;
+                    }
+                    started_on_bar = false;
+                }
+            }
+        }
+    });
+    if clear_press {
+        let pressed_while_open = egui::Popup::default_response_id(opener).with("press_started_while_open");
+        ctx.data_mut(|d| d.remove::<bool>(pressed_while_open));
+    }
+    ctx.data_mut(|d| d.insert_temp(on_bar, started_on_bar));
+    scroll.inner
+}
+
+/// Shows `opener`'s context menu with [`show_menu`]'s scrolling: a long menu scrolls within the
+/// window, and a press on its scroll bar doesn't close it. The menu closes on a click outside it;
+/// rows that pick a command close it with `ui.close()`.
+pub(crate) fn show_context_menu<R>(opener: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let ctx = opener.ctx.clone();
+    // Less the menu's frame, above and below, and a gap from the window's edge.
+    let room = (ctx.content_rect().height() - 2.0 * 24.0).max(120.0);
+    let tall = opener.id.with("context_menu_body_height");
+    let on_bar = opener.id.with("context_menu_press_on_bar");
+    let bar_area = tall.with("bar_area");
+    let prev_room = tall.with("scroll_room");
+    // Close outside only: a same-frame tap on the scroll bar cannot be told from a click by
+    // egui's press marker. Menu rows close the menu themselves.
+    let shown = egui::Popup::context_menu(opener).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(MENU_MIN_W);
+        scroll_menu_body(ui, opener, tall, on_bar, room, add)
+    });
     if shown.is_none() {
-        ctx.data_mut(|d| d.remove::<bool>(on_bar));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(on_bar);
+            d.remove::<(Rect, Rect)>(bar_area);
+            d.remove::<f32>(prev_room);
+        });
     }
     shown.map(|r| r.inner)
 }
@@ -920,27 +1078,255 @@ pub(crate) fn selectable_menu_row(ui: &mut Ui, icon: &str, label: &str, selected
     response
 }
 
+/// A row of a menu that closes on a pick: a dot before the current choice, and no fill of its own
+/// (a filled row is the one under the pointer or the keyboard). A menu that stays open has radio
+/// buttons instead.
+pub(crate) fn choice_row(ui: &mut Ui, selected: bool, label: impl Into<egui::WidgetText>) -> Response {
+    let label = label.into();
+    let text = label.text().to_string();
+    let response = ui.add(choice_button(ui, selected, label));
+    choice_info(ui, &response, selected, &text);
+    response
+}
+
+/// The button of [`choice_row`], for a row with more than a label. Give its response to
+/// [`choice_info`].
+pub(crate) fn choice_button<'a>(ui: &Ui, selected: bool, atoms: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    // As wide with no dot, so that the labels line up.
+    let dot = egui::Atom::paint(vec2(ui.spacing().icon_width, 0.0), move |ui, args| {
+        if selected {
+            ui.painter().circle_filled(args.rect.center(), CHOICE_DOT_R, args.fallback_text_color);
+        }
+    });
+    let mut atoms = atoms.into_atoms();
+    atoms.push_left(dot);
+    // Not `selected`, which fills the row.
+    egui::Button::new(atoms).frame(true).frame_when_inactive(false)
+}
+
+/// Tells screen readers that a [`choice_button`] named `text` is one of several choices.
+pub(crate) fn choice_info(ui: &Ui, response: &Response, selected: bool, text: &str) {
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, text));
+}
+
+/// The radius of the dot before a menu's current choice.
+const CHOICE_DOT_R: f32 = 3.2;
+
 /// A menu row with an icon that opens a submenu of `add`'s rows, at least [`SUBMENU_MIN_W`]
 /// wide: in a menu of [`menu_item`] rows, as tall as they are.
 pub fn submenu_row(ui: &mut Ui, icon: &str, label: &str, add: impl FnOnce(&mut Ui)) {
+    submenu_row_with(ui, icon, label, |ui| scrollable_submenu_body(ui, 0.0, false, add));
+}
+
+/// [`submenu_row`] around a whole `body`.
+fn submenu_row_with(ui: &mut Ui, icon: &str, label: &str, body: impl FnOnce(&mut Ui)) {
     let button = egui::Button::new(menu_text(ui, icon, label))
         .min_size(vec2(0.0, 24.0))
         .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None));
-    let (resp, _) = egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
-        ui.set_min_width(SUBMENU_MIN_W);
-        add(ui);
-    });
+    let config = submenu_config(ui);
+    let (resp, _) = egui::containers::menu::SubMenuButton::from_button(button).config(config).ui(ui, body);
     menu_icon(ui, &resp, icon);
 }
 
 /// A row that opens a submenu of `add`'s rows, at least [`SUBMENU_MIN_W`] wide: in a menu of
 /// plain buttons, as tall as they are (a menu of [`menu_item`] rows uses [`submenu_row`]).
+/// A list taller than [`LONG_SUBMENU_MAX_H`] scrolls within the window.
 pub fn submenu(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) -> Response {
-    ui.menu_button(label, |ui| {
+    submenu_with(ui, label, |ui| scrollable_submenu_body(ui, 0.0, false, add))
+}
+
+/// [`submenu`] around a whole `body`.
+fn submenu_with(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) -> Response {
+    if egui::containers::menu::is_in_menu(ui) {
+        let config = submenu_config(ui);
+        egui::containers::menu::SubMenuButton::new(label).config(config).ui(ui, body).0
+    } else {
+        ui.menu_button(label, body).response
+    }
+}
+
+/// Rows past which a list in [`filter_submenu`] has a filter box (#5255): about where it starts
+/// to scroll ([`LONG_SUBMENU_MAX_H`]).
+const FILTER_BOX_PAST: usize = 12;
+
+/// The least width of a list with a filter box, so its hint can be read.
+const FILTER_BOX_MIN_W: f32 = 160.0;
+
+/// What a list in [`filter_submenu`] lists, for its box's hint and its "nothing matches" line.
+#[derive(Clone, Copy)]
+pub(crate) enum FilterOf {
+    Fields,
+    /// A raster's bands, or colour ramps.
+    Other,
+}
+
+/// What is typed into a list's filter box, for the list to drop its other rows by.
+#[derive(Default)]
+pub(crate) struct ListFilter {
+    /// Lowercased.
+    needle: String,
+    matched: std::cell::Cell<bool>,
+}
+
+impl ListFilter {
+    /// Whether the row named `name` stays: it contains the typed text, case ignored, as the
+    /// Labels pane matches. `name` is in logical order, not as right-to-left text is painted.
+    pub(crate) fn keeps(&self, name: &str) -> bool {
+        let kept = self.needle.is_empty() || name.to_lowercase().contains(&self.needle);
+        self.matched.set(self.matched.get() || kept);
+        kept
+    }
+}
+
+/// [`submenu`] for a list with `rows` rows that a filter box can narrow: past
+/// [`FILTER_BOX_PAST`] of them it starts with one. `add` draws the rows [`ListFilter::keeps`],
+/// and any that always stay.
+pub(crate) fn filter_submenu(ui: &mut Ui, label: &str, of: FilterOf, rows: usize, add: impl FnOnce(&mut Ui, &ListFilter)) -> Response {
+    submenu_with(ui, label, |ui| filtered_body(ui, of, rows, add))
+}
+
+/// [`filter_submenu`] as a [`submenu_row`].
+pub(crate) fn filter_submenu_row(ui: &mut Ui, icon: &str, label: &str, of: FilterOf, rows: usize, add: impl FnOnce(&mut Ui, &ListFilter)) {
+    submenu_row_with(ui, icon, label, |ui| filtered_body(ui, of, rows, add));
+}
+
+/// What [`filtered_body`] keeps while its list is shown.
+#[derive(Clone, Default)]
+struct KeptFilter {
+    text: String,
+    /// The pass the list was last shown in.
+    pass: u64,
+    /// The size of the whole list, box included.
+    size: egui::Vec2,
+}
+
+/// The body of [`filter_submenu`]: a filter box above [`scrollable_submenu_body`], outside its
+/// scroll area. The text is forgotten once the list closes, so it opens whole next time.
+fn filtered_body(ui: &mut Ui, of: FilterOf, rows: usize, add: impl FnOnce(&mut Ui, &ListFilter)) {
+    let id = ui.scope_id().with("list_filter");
+    let pass = ui.ctx().cumulative_pass_nr();
+    // Not shown last pass: the list was closed since.
+    let mut kept = ui.data(|d| d.get_temp::<KeptFilter>(id)).filter(|k| k.pass + 1 >= pass).unwrap_or_default();
+    kept.pass = pass;
+    // Kept while it has text, so it stays when the rows left would fit without it.
+    if rows <= FILTER_BOX_PAST && kept.text.is_empty() {
+        let all = ListFilter::default();
+        scrollable_submenu_body(ui, 0.0, false, |ui| add(ui, &all));
+        return;
+    }
+    let (hint, nothing) = match of {
+        FilterOf::Fields => (tl!("Search fields"), tl!("No fields match")),
+        FilterOf::Other => (tl!("Search"), tl!("No matches")),
+    };
+    // Filtered, the list stays as large as the whole one, so it neither moves nor flips from above
+    // its row to below it under the typing.
+    if !kept.text.is_empty() {
+        ui.set_min_size(kept.size);
+    }
+    let top = ui.cursor().min.y;
+    let width = kept.size.x.max(FILTER_BOX_MIN_W);
+    ui.set_min_width(width);
+    let size = vec2(width, ui.spacing().interact_size.y);
+    let changed = ui.allocate_ui(size, |ui| search_field(ui, &mut kept.text, hint).changed()).inner;
+    ui.separator();
+    let used = ui.cursor().min.y - top;
+    let list = ListFilter { needle: kept.text.to_lowercase(), ..ListFilter::default() };
+    scrollable_submenu_body(ui, used, changed, |ui| {
+        add(ui, &list);
+        if !list.needle.is_empty() && !list.matched.get() {
+            ui.weak(nothing);
+        }
+    });
+    if kept.text.is_empty() {
+        kept.size = ui.min_rect().size();
+    }
+    if ui.will_parent_close() {
+        ui.data_mut(|d| d.remove::<KeptFilter>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, kept));
+    }
+}
+
+/// The most a submenu's rows take before they scroll: about 12 rows.
+pub const LONG_SUBMENU_MAX_H: f32 = 300.0;
+
+/// The rows of [`submenu`], [`submenu_row`], [`long_submenu`] and [`filter_submenu`]: plain while
+/// they fit in [`LONG_SUBMENU_MAX_H`] and the window, less the `used` height above them, scrolled
+/// within that height once they were taller last frame, with a row given keyboard focus scrolled
+/// into view. `to_top` shows a scrolled list from its first row again.
+fn scrollable_submenu_body(ui: &mut Ui, used: f32, to_top: bool, add: impl FnOnce(&mut Ui)) {
+    ui.set_min_width(SUBMENU_MIN_W);
+    // A row never wraps: a long label widens the submenu instead of wrapping into a taller row,
+    // as [`long_submenu`] already did for its lists.
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    // Fixed, not the room under the row: egui opens a submenu upward when it doesn't fit below,
+    // and the room under a low row would squeeze a short submenu. 24: the gap from the window's
+    // edge `show_menu` keeps.
+    let h = (LONG_SUBMENU_MAX_H.min(ui.ctx().content_rect().height() - 2.0 * 24.0) - used).max(0.0);
+    let tall = ui.scope_id().with("submenu_body_height");
+    let rows_id = ui.scope_id().with("submenu_rows");
+    let prev_room = tall.with("scroll_room");
+    let scrolls = ui.ctx().data(|d| d.get_temp::<f32>(tall)).is_some_and(|height| height > h);
+    if !scrolls {
+        ui.ctx().data_mut(|d| d.remove::<f32>(prev_room));
+        let top = ui.cursor().min.y;
+        ui.scope_builder(egui::UiBuilder::new().scope_id(rows_id), add);
+        let height = ui.min_rect().max.y - top;
+        ui.ctx().data_mut(|d| d.insert_temp(tall, height));
+        // Grown past the height: scrolls from the next frame, not the next input.
+        if height > h {
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    let reveal_retained = ui.ctx().data(|d| d.get_temp::<f32>(prev_room)).is_none_or(|prev| h < prev);
+    // Beside the rows, as `show_menu`'s bar is (#3636), not over them.
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let mut area = egui::ScrollArea::vertical().max_height(h);
+    if to_top {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    let scroll = area.show(ui, |ui| {
+        // The rows keep the width a plain submenu gives them; the bar sits beside them.
         ui.set_min_width(SUBMENU_MIN_W);
-        add(ui);
-    })
-    .response
+        ui.scope_builder(egui::UiBuilder::new().scope_id(rows_id), add);
+        reveal_focused_row(ui, reveal_retained);
+    });
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(tall, scroll.content_size.y);
+        d.insert_temp(prev_room, h);
+    });
+    // Shrunk to fit: drawn without the scroll area next frame, not at the next input.
+    if scroll.content_size.y <= h {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A submenu's config. In a menu that closes on any click, the submenu closes on clicks outside
+/// itself: egui has no press memory for submenu scroll bars, so a click on one would otherwise
+/// close the whole menu before it could scroll. Rows that pick a value close the menu themselves.
+fn submenu_config(ui: &Ui) -> egui::containers::menu::MenuConfig {
+    let mut config = egui::containers::menu::MenuConfig::find(ui);
+    if config.close_behavior == egui::PopupCloseBehavior::CloseOnClick {
+        config.close_behavior = egui::PopupCloseBehavior::CloseOnClickOutside;
+    }
+    config
+}
+
+/// A dropdown whose current choice, `shown`, goes on to the next line where it is too long for the
+/// pane, rather than past the pane's edge. A right-to-left choice's rows are broken here, as the
+/// dropdown's own wrapping would reverse them.
+pub(crate) fn wrapped_combo(ui: &Ui, id: impl egui::AsIdSalt, shown: &str) -> egui::ComboBox<'static> {
+    let space = ui.spacing();
+    let room = ui.available_width() - 2.0 * space.button_padding.x - space.icon_spacing - space.icon_width;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    egui::ComboBox::from_id_salt(id).selected_text(crate::i18n::fit_display_to(ui, shown, room, &font)).wrap()
+}
+
+/// [`submenu`] for a list named as one that can be long (a layer's fields, colour ramps); it
+/// scrolls the same way.
+pub fn long_submenu(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) -> Response {
+    submenu(ui, label, add)
 }
 
 /// A menu row's label: with an icon, it starts after it, so the icon is drawn inside the row (and the menu).
@@ -1011,11 +1397,11 @@ pub fn ribbon_combo(ui: &mut Ui, id: &str, label: &str, current: &str, options: 
             ui.label(egui::RichText::new(tl!(label)).size(11.5));
         }
         egui::ComboBox::from_id_salt(id)
-            .selected_text(current)
+            .selected_text(crate::i18n::shaped(current))
             .width(width)
             .show_ui(ui, |ui| {
                 for o in options {
-                    if ui.selectable_label(o == current, o).clicked() {
+                    if ui.selectable_label(o == current, crate::i18n::shaped(o)).clicked() {
                         out = Some(o.clone());
                     }
                 }
@@ -1115,8 +1501,12 @@ pub fn icon_button(ui: &mut Ui, icon: &str, hover: &str) -> Response {
 /// with `hint` and, once it holds text, a ✕ that clears it, across the width it is given (the
 /// caller adds margins and any separator). Escape clears the text, and on an empty box lets go
 /// of the focus. Returns the text box's response, marked changed when the ✕ or Escape clear it.
+///
+/// In a menu (#5255), ↑ and ↓ go on to the menu's rows, Enter does nothing, and Escape clears the
+/// text, or on an empty box closes the menu, without going further.
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     let t = Tokens::get(ui.ctx());
+    let menu = egui::containers::menu::is_in_menu(ui);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
         icons::paint(ui.painter(), r, "search", t.text_dim, t.accent);
@@ -1124,10 +1514,21 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
         let room = ui.available_width() - if clear { 22.0 + ui.spacing().item_spacing.x } else { 0.0 };
         // The box keeps Escape (egui would drop its focus on it before the global shortcuts ran,
         // which then take the key): Escape clears the text, and on an empty box lets go.
-        let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() };
-        let edit = egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE);
+        // In a menu ↑ and ↓ are the menu's, but for an input method's candidates.
+        let composing = menu && composing(ui);
+        let vertical_arrows = !menu || composing;
+        let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows, escape: true, ..Default::default() };
+        let mut edit = egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE);
+        if menu {
+            // Enter would take the focus from the box.
+            edit = edit.return_key(None::<egui::KeyboardShortcut>);
+        }
         let mut edit = ui.add(edit.desired_width(room).event_filter(keys));
-        if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if menu {
+            // egui gives screen readers the hint as a placeholder only.
+            ui.ctx().accesskit_node_builder(edit.id, |node| node.set_label(hint));
+            menu_search_keys(ui, &mut edit, text, composing);
+        } else if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if text.is_empty() {
                 edit.surrender_focus();
             } else {
@@ -1136,7 +1537,9 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
             }
         }
         if clear {
-            let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            // In a menu the ✕ takes no focus, so ↓ from the box reaches the first row.
+            let sense = if menu { Sense::CLICK } else { Sense::click() };
+            let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), sense);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Clear")));
             if resp.hovered() {
                 ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
@@ -1150,6 +1553,81 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
         edit
     })
     .inner
+}
+
+/// Whether an input method is composing text in the box drawn in `ui`: its Preedit, kept until
+/// the text is committed or dropped, or the box is no longer shown.
+fn composing(ui: &Ui) -> bool {
+    let id = ui.scope_id().with("composing");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let latest = ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => Some(!text.is_empty()),
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) => Some(false),
+            _ => None,
+        })
+    });
+    let kept = ui.data(|d| d.get_temp::<(bool, u64)>(id)).filter(|(_, at)| at + 1 >= pass);
+    let now = latest.unwrap_or_else(|| kept.is_some_and(|(on, _)| on));
+    ui.data_mut(|d| d.insert_temp(id, (now, pass)));
+    now
+}
+
+/// The pass a menu's search box last held text in.
+fn menu_search_text_id() -> egui::Id {
+    egui::Id::unique("menu_search_text")
+}
+
+/// Set when a menu's search box takes an Escape.
+fn menu_search_escape_id() -> egui::Id {
+    egui::Id::unique("menu_search_escape")
+}
+
+/// Whether a menu's search box holds text, this pass or the last: Escape is its own, to clear it,
+/// before it closes the menu (#5255).
+pub(crate) fn menu_search_holds_text(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(menu_search_text_id())).is_some_and(|held| held + 1 >= pass)
+}
+
+/// Whether a menu's search box took an Escape since this was last asked.
+pub(crate) fn take_menu_search_escape(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(menu_search_escape_id())).is_some()
+}
+
+/// [`search_field`]'s Enter and Escape in a menu, taken so that neither reaches the menu, a dialog
+/// or the map behind. While an input method is composing, or on the frame it ends, they do nothing.
+/// Also keeps the focus on the box from an arrow that came as composing began.
+fn menu_search_keys(ui: &mut Ui, edit: &mut Response, text: &mut String, composing: bool) {
+    let ime = composing || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+    if composing && edit.has_focus() {
+        // egui read this frame's ↑ or ↓ by the last frame's filter, before composing: drop the
+        // move before the menu takes it to a row.
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    if edit.has_focus() {
+        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+    // Escape also with the focus on a row, while the box has text.
+    if edit.has_focus() || !text.is_empty() {
+        // A held key clears once, and doesn't go on to close the menu.
+        let pressed = ui
+            .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })));
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) && pressed && !ime {
+            if text.is_empty() {
+                ui.close();
+            } else {
+                text.clear();
+                edit.mark_changed();
+                edit.request_focus();
+            }
+            ui.data_mut(|d| d.insert_temp(menu_search_escape_id(), true));
+        }
+    }
+    if !text.is_empty() {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(menu_search_text_id(), pass));
+    }
 }
 
 /// A colour button whose picker has no "Additive" blending (#381). RustGIS symbols blend normally
@@ -1286,6 +1764,12 @@ mod tests {
         }
         h.run_steps(2);
         assert!(h.query_by_label("Row 4").is_some(), "a click on its scroll bar keeps it open");
+        h.input_mut().events.extend([
+            egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        h.run_steps(2);
+        assert!(h.query_by_label("Row 4").is_some(), "a same-frame tap on its scroll bar keeps it open");
         h.get_by_label("Row 3").click();
         h.run_steps(3);
         assert!(h.query_by_label("Row 3").is_none(), "a click in a row closes it");
@@ -1304,6 +1788,353 @@ mod tests {
         }
         h.run_steps(2);
         assert!(h.query_by_label("Row 1").is_none(), "a click outside closes it");
+    }
+
+    /// [`super::picked`] closes a menu that sets one thing, and leaves one that
+    /// [`super::holds_settings`] open (#5298).
+    #[test]
+    fn picked_closes_only_a_menu_that_sets_one_thing() {
+        fn rows(ui: &mut egui::Ui, _: &mut crate::RustGisApp) {
+            let row = ui.button("Row");
+            super::picked(ui, &row);
+        }
+        for several in [false, true] {
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().build_ui_state(
+                move |ui, app: &mut crate::RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                    } else if several {
+                        super::big_form_menu(ui, app, "settings", "Open", "", super::holds_settings(rows));
+                    } else {
+                        super::big_form_menu(ui, app, "settings", "Open", "", rows);
+                    }
+                },
+                crate::RustGisApp::with_sample(),
+            );
+            h.run();
+            h.get_by_label("Open").click();
+            h.run();
+            h.get_by_label("Row").click();
+            h.run();
+            assert_eq!(h.query_by_label("Row").is_some(), several, "still open, holding several settings: {several}");
+        }
+    }
+
+    /// The long top-level menus named in #5349 share the same bounded list and retain the close
+    /// behavior their callers choose.
+    #[test]
+    fn a_forty_row_menu_stays_in_a_1280_by_720_window() {
+        for close in [egui::PopupCloseBehavior::CloseOnClick, egui::PopupCloseBehavior::CloseOnClickOutside] {
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 720.0)).build_ui_state(
+                move |ui, picked: &mut Option<usize>| {
+                    super::menu_button(ui, "Open", close, |ui| {
+                        for i in 0..40 {
+                            if ui.button(format!("Row {i}")).clicked() {
+                                *picked = Some(i);
+                            }
+                        }
+                    });
+                },
+                None,
+            );
+            let open = |h: &mut egui_kittest::Harness<'_, Option<usize>>| {
+                h.get_by_label("Open").click();
+                h.run_steps(4);
+                assert!(h.query_by_label("Row 0").is_some(), "the menu opens ({close:?})");
+            };
+
+            open(&mut h);
+            h.get_by_label("Row 39").scroll_to_me();
+            h.run_steps(3);
+            let last = h.get_by_label("Row 39").rect();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            assert!(window.contains_rect(last), "the last row is reachable within the window ({close:?}): {last:?}");
+
+            let bar = egui::pos2(last.max.x + 7.0, last.center().y);
+            h.event(egui::Event::PointerMoved(bar));
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: bar,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run();
+            }
+            h.run_steps(2);
+            assert!(h.query_by_label("Row 39").is_some(), "a scroll bar click keeps the menu open ({close:?})");
+
+            let outside = egui::pos2(1275.0, 715.0);
+            h.event(egui::Event::PointerMoved(outside));
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run();
+            }
+            h.run_steps(2);
+            assert!(h.query_by_label("Row 39").is_none(), "a click outside closes the menu ({close:?})");
+
+            open(&mut h);
+            h.get_by_label("Row 39").scroll_to_me();
+            h.run();
+            let last = h.get_by_label("Row 39").rect();
+            assert!(window.contains_rect(last), "the last row is visible before it is picked ({close:?}): {last:?}");
+            h.get_by_label("Row 39").click();
+            h.run_steps(2);
+            assert_eq!(*h.state(), Some(39), "the last row can be picked ({close:?})");
+            assert_eq!(
+                h.query_by_label("Row 39").is_some(),
+                close == egui::PopupCloseBehavior::CloseOnClickOutside,
+                "the caller's close behavior is retained ({close:?})"
+            );
+        }
+    }
+
+    /// A long submenu inside a menu that closes on any click scrolls within the window, a press
+    /// on its scroll bar leaves it open, and picking a row closes it (#5182).
+    #[test]
+    fn a_long_submenu_in_a_click_closing_menu_scrolls_and_keeps_open() {
+        for row_kind in [false, true] {
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 500.0)).build_ui(move |ui| {
+                let opener = ui.button("Open");
+                super::show_menu(&opener, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                    let rows = |ui: &mut egui::Ui| {
+                        for i in 0..40 {
+                            if ui.button(format!("Sub row {i}")).clicked() {
+                                ui.close();
+                            }
+                        }
+                    };
+                    if row_kind {
+                        super::submenu_row(ui, "", "Long", rows);
+                    } else {
+                        super::submenu(ui, "Long", rows);
+                    }
+                });
+            });
+            h.run_steps(2);
+            h.get_by_label("Open").click();
+            h.run_steps(2);
+            h.get_by_label("Long").hover();
+            h.run_steps(3);
+            assert!(h.query_by_label("Sub row 1").is_some(), "the submenu opens (row_kind: {row_kind})");
+            let top = h.get_by_label("Sub row 1").rect().min.y;
+            h.hover_at(h.get_by_label("Sub row 1").rect().center());
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -80.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            h.run_steps(3);
+            assert!(h.get_by_label("Sub row 1").rect().min.y < top, "the submenu scrolls within the window (row_kind: {row_kind})");
+            let row = h.get_by_label("Sub row 4").rect();
+            let bar = egui::pos2(row.max.x + 7.0, row.center().y);
+            h.event(egui::Event::PointerMoved(bar));
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: bar,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run();
+            }
+            h.run_steps(2);
+            assert!(h.query_by_label("Sub row 4").is_some(), "a press on the submenu bar keeps it open (row_kind: {row_kind})");
+            h.input_mut().events.extend([
+                egui::Event::PointerButton {
+                    pos: bar,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: bar,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            h.run_steps(2);
+            assert!(h.query_by_label("Sub row 4").is_some(), "a same-frame tap on the submenu bar keeps it open (row_kind: {row_kind})");
+            h.get_by_label("Sub row 39").scroll_to_me();
+            h.run();
+            h.get_by_label("Sub row 39").click();
+            h.run_steps(3);
+            assert!(h.query_by_label("Long").is_none(), "picking a submenu row closes the menu (row_kind: {row_kind})");
+        }
+    }
+
+    /// A focused row keeps its id and focus when a submenu body starts scrolling after the
+    /// window shrinks past its rows (#5182).
+    #[test]
+    fn a_focused_submenu_row_keeps_focus_when_the_body_starts_scrolling() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 800.0)).build_ui(|ui| {
+            let opener = ui.button("Open");
+            super::show_menu(&opener, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                super::submenu(ui, "Long", |ui| {
+                    for i in 0..10 {
+                        let _ = ui.button(format!("Sub row {i}"));
+                    }
+                });
+            });
+        });
+        h.run_steps(2);
+        h.get_by_label("Open").click();
+        h.run_steps(2);
+        h.get_by_label("Long").hover();
+        h.run_steps(3);
+        h.get_by_label("Sub row 8").focus();
+        h.run();
+        assert!(h.get_by_label("Sub row 8").is_focused(), "the row takes focus");
+        h.set_size(egui::vec2(420.0, 180.0));
+        h.run_steps(4);
+        assert!(h.get_by_label("Sub row 8").is_focused(), "the focused row keeps its id when the body switches to scrolling");
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 180.0));
+        let rect = h.get_by_label("Sub row 8").rect();
+        assert!(window.contains_rect(rect), "the focused row scrolls into view when the body starts scrolling: {rect:?}");
+        // Wheel input still scrolls after focus is revealed.
+        let y_before = rect.min.y;
+        h.hover_at(rect.center());
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 60.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(3);
+        assert!(h.get_by_label("Sub row 8").rect().min.y > y_before, "wheel input still scrolls after revealing focus");
+    }
+
+    /// The same for a top-level menu body.
+    #[test]
+    fn a_focused_menu_row_keeps_focus_when_the_menu_starts_scrolling() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 800.0)).build_ui(|ui| {
+            let opener = ui.button("Open");
+            super::show_menu(&opener, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                for i in 0..10 {
+                    let _ = ui.button(format!("Row {i}"));
+                }
+            });
+        });
+        h.run_steps(2);
+        h.get_by_label("Open").click();
+        h.run_steps(3);
+        h.get_by_label("Row 8").focus();
+        h.run();
+        assert!(h.get_by_label("Row 8").is_focused(), "the row takes focus");
+        h.set_size(egui::vec2(420.0, 180.0));
+        h.run_steps(4);
+        assert!(h.get_by_label("Row 8").is_focused(), "the focused row keeps its id when the menu switches to scrolling");
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 180.0));
+        let rect = h.get_by_label("Row 8").rect();
+        assert!(window.contains_rect(rect), "the focused row scrolls into view when the menu starts scrolling: {rect:?}");
+        // Wheel input still scrolls after focus is revealed.
+        let y_before = rect.min.y;
+        h.hover_at(rect.center());
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 60.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(3);
+        assert!(h.get_by_label("Row 8").rect().min.y > y_before, "wheel input still scrolls after revealing focus");
+    }
+
+    /// A long context menu scrolls within the window, a press on its scroll bar leaves it open,
+    /// and picking a row closes it (#5182).
+    #[test]
+    fn a_long_context_menu_scrolls_and_keeps_open() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(300.0, 300.0)).build_ui(|ui| {
+            let opener = ui.button("Right click");
+            super::show_context_menu(&opener, |ui| {
+                for i in 0..40 {
+                    if ui.button(format!("Ctx row {i}")).clicked() {
+                        ui.close();
+                    }
+                }
+            });
+        });
+        h.run_steps(2);
+        let at = h.get_by_label("Right click").rect().center();
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(3);
+        assert!(h.query_by_label("Ctx row 1").is_some(), "the context menu opens");
+        let top = h.get_by_label("Ctx row 1").rect().min.y;
+        h.hover_at(h.get_by_label("Ctx row 1").rect().center());
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(3);
+        assert!(h.get_by_label("Ctx row 1").rect().min.y < top, "it scrolls within the window");
+        let row = h.get_by_label("Ctx row 4").rect();
+        let bar = egui::pos2(row.max.x + 7.0, row.center().y);
+        h.event(egui::Event::PointerMoved(bar));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: bar,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Ctx row 4").is_some(), "a press on its scroll bar keeps it open");
+        h.input_mut().events.extend([
+            egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        h.run_steps(2);
+        assert!(h.query_by_label("Ctx row 4").is_some(), "a same-frame tap on its scroll bar keeps it open");
+        h.get_by_label("Ctx row 39").scroll_to_me();
+        h.run();
+        h.get_by_label("Ctx row 39").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Ctx row 39").is_none(), "picking a row closes the context menu");
+    }
+
+    /// The ✕ in a search field clears its text.
+    #[test]
+    fn search_field_clear_button_clears_the_text() {
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, text: &mut String| {
+                super::search_field(ui, text, "Search");
+            },
+            "abc".to_string(),
+        );
+        h.run_steps(2);
+        h.get_by_label("Clear").click();
+        h.run_steps(2);
+        assert_eq!(h.state(), "", "the ✕ clears the text");
     }
 
     /// A toolbar control reached with Tab past the row's visible part is scrolled into view, so
@@ -1525,3 +2356,51 @@ mod tests {
 
 #[cfg(test)]
 mod split_tests;
+
+/// The shapes a menu holding `rows` drew over its own frame, in the last frame: not those of what
+/// lies under the menu.
+#[cfg(test)]
+pub(crate) fn menu_shapes(output: &egui::FullOutput, rows: Rect) -> Vec<egui::Shape> {
+    fn flatten(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| flatten(s, out)),
+            s => out.push(s.clone()),
+        }
+    }
+    let mut shapes = Vec::new();
+    output.shapes.iter().for_each(|s| flatten(&s.shape, &mut shapes));
+    let frame = shapes.iter().rposition(|s| matches!(s, egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(rows)));
+    shapes.split_off(frame.expect("the menu has a frame") + 1)
+}
+
+/// The texts the last frame painted whose centre is in `within`, left to right, each with the
+/// colour it is painted in.
+#[cfg(test)]
+pub(crate) fn text_inks(output: &egui::FullOutput, within: Rect) -> Vec<(String, egui::Color32)> {
+    fn walk(shape: &egui::Shape, within: Rect, out: &mut Vec<(f32, String, egui::Color32)>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, within, out)),
+            egui::Shape::Text(t) if within.contains(t.visual_bounding_rect().center()) => {
+                let Some(section) = t.galley.job.sections.first() else { return };
+                let own = t.override_text_color.unwrap_or(section.format.color);
+                let ink = if own == egui::Color32::PLACEHOLDER { t.fallback_color } else { own };
+                out.push((t.pos.x, t.galley.text().to_string(), ink));
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    output.shapes.iter().for_each(|s| walk(&s.shape, within, &mut found));
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, text, ink)| (text, ink)).collect()
+}
+
+/// The centre and radius of each filled circle of `shapes` in `row`.
+#[cfg(test)]
+pub(crate) fn dots_in(shapes: &[egui::Shape], row: Rect) -> Vec<(egui::Pos2, f32)> {
+    let dot = |s: &egui::Shape| match s {
+        egui::Shape::Circle(c) if c.fill.a() > 0 && row.contains(c.center) => Some((c.center, c.radius)),
+        _ => None,
+    };
+    shapes.iter().filter_map(dot).collect()
+}

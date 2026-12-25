@@ -4,7 +4,8 @@
 
 use rustgis_data::GeometryType;
 use rustgis_map::effects::{
-    Aggregation, Blend, Cluster, Displacement, DisplayFilter, DropShadow, Extrusion, HeatMap, OuterGlow, Placement, ValueMask,
+    Aggregation, Blend, Cluster, Displacement, DisplayFilter, DropShadow, Extrusion, HeatMap, OuterGlow, Placement, Tone, ToneMask,
+    ValueMask,
 };
 use serde_json::{Value, json};
 
@@ -16,29 +17,38 @@ use crate::{CmdResult, CommandSpec as C, Session};
 fn need_raster(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.is_raster() => None,
-        Some(_) => Some("this works on raster layers"),
-        None => Some("select a layer in the Layers pane first"),
+        Some(_) => Some(super::RASTER_LAYER_REQUIRED),
+        None => Some(super::NO_ACTIVE_LAYER),
     }
+}
+
+/// The map has a layer `layer.tone` takes: a raster, a tile layer, which is never active, or a
+/// feature layer saved with a tone, which it clears.
+fn need_toned(s: &Session) -> Option<&'static str> {
+    let any = !s.map().tiles.is_empty() || s.map().layers.iter().any(|l| l.is_raster() || l.tone.is_some());
+    (!any).then_some("a tone is for raster and tile layers, and the map has none")
 }
 
 fn need_polygons(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.geometry_type() == GeometryType::Polygon => None,
         Some(_) => Some("this works on polygon layers"),
-        None => Some("select a layer in the Layers pane first"),
+        None => Some(super::NO_ACTIVE_LAYER),
     }
 }
 
 /// The most rows [`weighs_nothing`] reads a field for: about 20 ms on the window's thread at
 /// most (measured: 17 ms for a million failed number parses), where it runs with
-/// `layer.aggregation`, a project's opening and a service refresh.
+/// `layer.aggregation`, `labels.placement`'s priority (#4826), a project's opening and a service
+/// refresh.
 pub(crate) const WEIGHT_ROWS_READ: usize = 1_000_000;
 
 /// The most rows an expression weight is worked out for by [`weighs_nothing`]: an expression
 /// costs more a row than reading a field.
 pub(crate) const WEIGHT_EXPRESSION_ROWS: usize = 100_000;
 
-/// What [`weighs_nothing`] finds of a heat map's weight; a weight is named quoted, for a message.
+/// What [`weighs_nothing`] finds of a heat map's weight, or of a label class's priority; either is
+/// named quoted, for a message.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Weighing {
     /// A row gives a number, or the weight isn't judged (a numeric field, an empty or new layer,
@@ -247,7 +257,8 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<(HeatM
         Some(Value::String(t)) if t.trim().is_empty() => heat.weight = None,
         Some(Value::String(t)) => {
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
-            let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
+            let e = rustgis_data::query::parse_fields_with_diagnostics(t, ds)
+                .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, "weight doesn't read"))?;
             // A field it reads whose name another field shares ignoring case is refused, as other
             // settings kept by a field's name are (#1955).
             for (i, f) in ds.fields.iter().enumerate() {
@@ -395,6 +406,195 @@ fn set_beneath<E: Beneath>(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({E::KEY: effect.json()}))
 }
 
+/// What `layer.tone` changes: a map layer by its id, or a tile layer by its place in the list.
+#[derive(Clone, Copy)]
+enum Toned {
+    Layer(u32),
+    Tiles(usize),
+}
+
+/// The layer `layer.tone` names: a tile layer by `index`, as `map.setTiles` takes it, or `layer`,
+/// a map layer's id or the name of either; by default the active layer, or the tile layer picked
+/// in the Layers pane. A name several of them have is refused, not guessed.
+fn toned(input: &impl super::InputSource, p: &Value) -> Result<Toned, String> {
+    let context = input.input_context();
+    let map = context.map();
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("index") {
+        if given("layer") {
+            return Err("give layer or index, not both".into());
+        }
+        let i = super::uint(p, "index").and_then(|i| usize::try_from(i).ok()).filter(|i| *i < map.tiles.len());
+        return i.map(Toned::Tiles).ok_or_else(|| "no tile layer at that index".into());
+    }
+    if let Some(name) = p.get("layer").and_then(Value::as_str) {
+        let named = |n: &str| n.eq_ignore_ascii_case(name.trim());
+        let tiles = map.tiles.iter().enumerate().filter(|(_, t)| named(&t.name)).map(|(i, _)| Toned::Tiles(i));
+        let mut found = tiles.chain(map.layers.iter().filter(|l| l.is_raster() && named(&l.name)).map(|l| Toned::Layer(l.id)));
+        if let Some(one) = found.next() {
+            // (A feature layer of that name takes no tone, so the other is meant.)
+            if found.next().is_some() {
+                return Err(format!(
+                    "more than one raster or tile layer is named '{name}': give the raster layer's id, or the tile layer's index (0 = top)"
+                ));
+            }
+            return Ok(one);
+        }
+    } else if !given("layer")
+        && context.active_layer.is_none()
+        && let Some(i) = map.tiles.iter().position(|t| t.selected)
+    {
+        return Ok(Toned::Tiles(i));
+    }
+    context.layer_id(p).map(Toned::Layer)
+}
+
+/// The polygon layer a tone's `mask` (an object) names, by its name or its id.
+fn tone_mask_layer<'a>(map: &'a rustgis_map::Map, mask: &Value) -> Result<&'a rustgis_map::Layer, String> {
+    match mask.get("layer") {
+        Some(Value::String(name)) if !name.trim().is_empty() => mask_layer(map, name, false, None),
+        Some(id @ Value::Number(_)) => {
+            let found = super::uint(mask, "layer").and_then(|id| map.layer(u32::try_from(id).ok()?));
+            let l = found.filter(|l| l.geometry_type() == GeometryType::Polygon).ok_or_else(|| format!("no polygon layer {id}"))?;
+            // Kept by name, as a layer's own mask is, which finds the first one named so.
+            if mask_layer(map, &l.name, false, None)?.id != l.id {
+                return Err(format!("another polygon layer is named '{}': rename one, as a mask keeps its layer by name", l.name));
+            }
+            Ok(l)
+        }
+        _ => Err("a tone's mask names its polygon layer: {\"layer\": name or id, \"inside\"?, \"feather\"?}".into()),
+    }
+}
+/// The layer of `map` whose shapes or values say where the raster `l` is drawn (Masking), if any: an
+/// export that draws the raster alone would show what the map hides.
+pub(super) fn raster_masked_by<'a>(map: &rustgis_map::Map, l: &'a rustgis_map::Layer) -> Option<&'a str> {
+    let shapes = l.mask.as_deref().filter(|name| map.mask_polygon_layer(name).is_some());
+    let values = || l.raster_mask.as_ref().map(|m| m.raster.as_str()).filter(|name| map.layer_by_name(name).is_some());
+    shapes.or_else(values)
+}
+
+/// Refuses for web tiles a raster the map masks ([`raster_masked_by`]), as one whose tone is.
+pub(super) fn whole_for_tiles(map: &rustgis_map::Map, l: &rustgis_map::Layer) -> Result<(), String> {
+    raster_masked_by(map, l).map_or(Ok(()), |by| {
+        Err(format!(
+            "'{}' is masked by '{by}', which web tiles can't take: take the mask off (layer.mask with \"mask\": null) before exporting tiles",
+            l.name
+        ))
+    })
+}
+
+/// Takes off a tone's mask when the map in view has no polygon layer of the name it gives, and says
+/// so of `what`, which brought the tone.
+pub(super) fn unmask_tone(s: &mut Session, what: &str, tone: &mut Option<Tone>) {
+    let mask = tone.as_mut().and_then(|t| t.mask.take_if(|m| s.map().mask_polygon_layer(&m.layer).is_none()));
+    let Some(mask) = mask else { return };
+    let text = "{what}: this map has no polygon layer '{mask}', which its tone is masked by, so the tone covers the whole layer";
+    let text = crate::notice_text::NoticeText::format(text, [("what", what.to_string().into()), ("mask", mask.layer.into())]);
+    s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, text);
+}
+
+/// `layer.tone`'s `mask`: `None` when it is left out, `Some(None)` for null (the whole layer).
+fn tone_mask(map: &rustgis_map::Map, p: &Value) -> Result<Option<Option<ToneMask>>, String> {
+    let Some(given) = p.get("mask") else { return Ok(None) };
+    if given.is_null() {
+        return Ok(Some(None));
+    }
+    let keys = given.as_object().ok_or("mask is {\"layer\": a polygon layer, \"inside\"?, \"feather\"?}, or null for the whole layer")?;
+    if let Some(key) = keys.keys().find(|k| !["layer", "inside", "feather"].contains(&k.as_str())) {
+        return Err(format!("a tone's mask has no '{key}': it takes layer, inside and feather"));
+    }
+    let set = |k: &str| given.get(k).filter(|v| !v.is_null());
+    let inside = set("inside").map_or(Some(true), super::bool_value).ok_or("inside is true or false")?;
+    let feather = set("feather").map_or(Some(0.0), |_| f(given, "feather")).ok_or("feather is a number of millimetres")?;
+    Ok(Some(Some(ToneMask { layer: tone_mask_layer(map, given)?.name.clone(), inside, feather })))
+}
+
+/// Binds the layer or tile layer `layer.tone` changes, and its mask's polygon layer.
+pub(crate) fn tone_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = match toned(input, p) {
+        Ok(Toned::Tiles(i)) => super::tiles::tile_inputs(input.map(), [i]),
+        // By its id: a feature layer of its name, which takes no tone, may come first.
+        Ok(Toned::Layer(id)) if p.get("layer").is_some_and(Value::is_string) => super::Inputs::single_layer(input, &json!({"layer": id}))?,
+        _ => super::Inputs::single_layer(input, p)?,
+    };
+    let map = input.map();
+    match p.get("mask").and_then(|m| Some((m, m.get("layer")?))) {
+        Some((_, Value::String(name))) => tile_mask_inputs(map, &json!({"mask": name}), &mut inputs)?,
+        Some((mask, Value::Number(_))) => inputs.extend(super::Inputs::layers([(map, tone_mask_layer(map, mask)?)])),
+        _ => {}
+    }
+    Ok(inputs)
+}
+
+/// `layer.tone` (#5200): greys, lightens or changes the contrast of one raster or tile layer. A
+/// key left out or null keeps the current value (a null `mask` takes the mask off); one out of
+/// range or of the wrong type is refused, changing nothing. All at 0, or `"reset": true`, takes the
+/// tone off, its mask with it (a feature layer takes only that, which clears one saved with it).
+fn set_tone(s: &mut Session, p: &Value) -> CmdResult {
+    const KEYS: [&str; 3] = ["saturation", "brightness", "contrast"];
+    let target = toned(s, p)?;
+    let reset = match p.get("reset") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("reset is true or false".into()),
+    };
+    let given: Vec<&str> = KEYS.into_iter().chain(["mask"]).filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect();
+    if reset && !given.is_empty() {
+        return Err(format!("{} can't be given with \"reset\": true", given.join(", ")));
+    }
+    if !reset && given.is_empty() && p.get("mask").is_none() {
+        return Err("give saturation, brightness or contrast (-100 to 100), mask, or \"reset\": true".into());
+    }
+    let (name, now) = match target {
+        Toned::Layer(id) => {
+            let l = s.map().layer(id).ok_or("no such layer")?;
+            if !l.is_raster() && !reset {
+                return Err(rustgis_data::error::ErrorCode::WrongLayerType.message(format!(
+                    "layer '{}' is a feature layer: a tone is for raster layers and tile layers (imagery, basemaps, WMS)",
+                    l.name
+                )));
+            }
+            (l.name.clone(), l.tone.as_ref())
+        }
+        Toned::Tiles(i) => s.map().tiles.get(i).map(|t| (t.name.clone(), t.tone.as_ref())).ok_or("no tile layer at that index")?,
+    };
+    // One opened out of range (edited by hand) starts from what it draws with.
+    let mut tone = if reset { Tone::default() } else { now.map(|t| t.drawn()).unwrap_or_default() };
+    for (key, value) in KEYS.into_iter().zip([&mut tone.saturation, &mut tone.brightness, &mut tone.contrast]) {
+        if given.contains(&key) {
+            *value = f(p, key).ok_or_else(|| format!("{key} is a number from -100 to 100"))?;
+        }
+    }
+    if let Some(mask) = tone_mask(s.map(), p)? {
+        tone.mask = mask;
+    }
+    tone.check()?;
+    if tone.mask.is_some() && !tone.shows() {
+        if given.contains(&"mask") {
+            return Err("a mask says where a tone applies: give saturation, brightness or contrast with it, one of them not 0".into());
+        }
+        let text = format!("{name}: the tone is taken off, and its mask with it");
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, text.into());
+    }
+    let tone = Some(tone).filter(Tone::shows);
+    let answer = json!({"layer": name, "tone": tone.as_ref().map(tone_json)});
+    let m = s.map_mut();
+    match target {
+        Toned::Layer(id) => m.layer_mut(id).ok_or("no such layer")?.tone = tone,
+        Toned::Tiles(i) => m.tiles.get_mut(i).ok_or("no tile layer at that index")?.tone = tone,
+    }
+    Ok(answer)
+}
+
+/// A tone as `layer.tone` takes it.
+pub(super) fn tone_json(t: &Tone) -> Value {
+    let mut tone = json!({"saturation": t.saturation, "brightness": t.brightness, "contrast": t.contrast});
+    if let (Some(m), Some(o)) = (&t.mask, tone.as_object_mut()) {
+        o.insert("mask".into(), json!({"layer": m.layer, "inside": m.inside, "feather": m.feather}));
+    }
+    tone
+}
+
 pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.blend", "Layer Blend", "Style › Effects", |s, p| {
@@ -406,19 +606,27 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_layer)
         .params(r#"{"layer"?, "mode": "normal"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"difference"}"#),
+        C::new("layer.tone", "Layer Tone", "Style › Effects", set_tone)
+            .inputs(tone_inputs)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .when(need_toned)
+            .params(
+                r#"{"layer"?: a raster layer's name or id, or a tile layer's name (the active layer, or the tile layer picked in the Layers pane, by default), "index"?: a tile layer by its number (0 = top), as map.setTiles takes it, in place of layer, "saturation"?: -100 (greys) to 100, "brightness"?: -100 (black) to 100 (white), "contrast"?: -100 (flat grey) to 100, "mask"?: {"layer": a polygon layer's name or id, "inside"?: bool (default true; false: outside its shapes), "feather"?: 0 to 50 millimetres on the page its edge fades over, outward (default 0)} or null (the whole layer again), "reset"?: bool} (changes the colours of that layer alone, wherever it is drawn, leaving what is transparent as it is; map.effects does the same to the whole view. A key left out or null keeps the layer's value, 0 at first, except mask, which null takes off; all at 0, or "reset": true, which takes no other key, removes the tone and its mask. A mask applies the tone only inside, or only outside, the shapes of a polygon layer, hidden or not. The colours of its legend stay as they are)"#,
+            ),
         C::new("layer.shadow", "Drop Shadow", "Style › Effects", set_beneath::<DropShadow>)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .when(need_layer)
             .params(
-                r##"{"layer"?, "dx"?: points across, -100 to 100 (default 1), "dy"?: points down, -100 to 100 (default 1.5), "blur"?: points the edge spreads, 0 to 50 (default 2; 0: a hard edge), "color"?: "#RRGGBB" (default black), "opacity"?: 0 to 1 (default 0.5), "off"?: bool} (a soft shadow drawn under a vector layer, cast by its features, not its labels; a key left out or null keeps the layer's shadow's value, or the default when it has none; "off": true removes the shadow and takes no other key; a raster layer takes only that)"##,
+                r##"{"layer"?, "dx"?: points (1/96 inch) across, -100 to 100 (default 1), "dy"?: points (1/96 inch) down, -100 to 100 (default 1.5), "blur"?: points (1/96 inch) the edge spreads, 0 to 50 (default 2; 0: a hard edge), "color"?: "#RRGGBB" (default black), "opacity"?: 0 to 1 (default 0.5), "off"?: bool} (a soft shadow drawn under a vector layer, cast by its features, not its labels; a key left out or null keeps the layer's shadow's value, or the default when it has none; "off": true removes the shadow and takes no other key; a raster layer takes only that)"##,
             ),
         C::new("layer.glow", "Outer Glow", "Style › Effects", set_beneath::<OuterGlow>)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .when(need_layer)
             .params(
-                r##"{"layer"?, "spread"?: points the features are widened by before the blur, 0 to 50 (default 1), "blur"?: points the edge spreads, 0 to 50 (default 3; 0: a hard edge), "color"?: "#RRGGBB" (default white), "opacity"?: 0 to 1 (default 0.9), "off"?: bool} (a soft glow drawn round a vector layer, under it and over its drop shadow, cast by its features, not its labels; a key left out or null keeps the layer's glow's value, or the default when it has none; "off": true removes the glow and takes no other key; a raster layer takes only that)"##,
+                r##"{"layer"?, "spread"?: points (1/96 inch) the features are widened by before the blur, 0 to 50 (default 1), "blur"?: points (1/96 inch) the edge spreads, 0 to 50 (default 3; 0: a hard edge), "color"?: "#RRGGBB" (default white), "opacity"?: 0 to 1 (default 0.9), "off"?: bool} (a soft glow drawn round a vector layer, under it and over its drop shadow, cast by its features, not its labels; a key left out or null keeps the layer's glow's value, or the default when it has none; "off": true removes the glow and takes no other key; a raster layer takes only that)"##,
             ),
         C::new("layer.mask", "Masking", "Style › Drawing", |s, p| {
             let id = s.layer_id(p)?;
@@ -542,7 +750,7 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"cluster"|"displacement"|"none", "size"?: points (bins: 4 to 400, default 24), "distance"?: points (cluster and displacement: how near on the page a point must lie to a group's first point, across and down, to join it; 1 to 200, default 11.3, QGIS's 3 mm), "placement"?: "ring"|"rings"|"grid" (displacement: a group's points on one ring around its middle, on rings around its center symbol, or on a grid; default "ring"), "ring"?: colour|bool|null (displacement: the ring's, or a grid's lines', colour, default #7d7d7d; true: shown, in that colour when it was off; false or null: none), "ringWidth"?: points (displacement: 0 to 20, default 1.5, QGIS's 0.4 mm), "gap"?: points (displacement: more room between the middle and the ring, or between a grid's places; 0 to 100, default 0), "center"?: colour|bool|null (displacement: the center symbol's fill, a circle at the group's middle, default red; true: shown, in red when it was off; false or null: none), "centerSize"?: points (displacement: the center symbol's diameter, 0 to 100, default 7.6, QGIS's 2 mm), "centerOutline"?: colour|bool|null (displacement: the center symbol's outline, default #232323; true: shown, dark grey when it was off; false or null: none, and a center clear with none draws nothing but keeps its room), "symbolSize"?: points (cluster: its circle's diameter; 4 to 100, default 15.1, QGIS's 4 mm), "fill"?: colour|null (cluster: its circle's fill; null: its points' own colour where they all have one, else the layer's first symbol's), "outline"?: colour (cluster: its circle's outline, default #232323), "count"?: colour|bool|null (cluster: the colour the number of its points is written in, default white; false or null: none), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a weight that gives no number for any point is refused (said instead on a layer too large to read whole); a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap, cluster and displacement: a key left out keeps the layer's current setting (displacement switched to from clusters starts from their distance), except that "radiusUnit" given without "radius" and changing the unit takes that unit's default radius (20 points or 1000 metres), and a stored value out of range (a file edited by hand) is saved as drawn: a radius, distance, symbolSize, ringWidth, gap or centerSize held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation; a key of another shape (bins' "size", a heat map's, clusters' or displacement's keys, which "none" or no "shape" doesn't take either), given other than null, is refused)"#,
+            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"cluster"|"displacement"|"none", "size"?: points (1/96 inch; bins: 4 to 400, default 24), "distance"?: points (1/96 inch; cluster and displacement: how near on the page a point must lie to a group's first point, across and down, to join it; 1 to 200, default 11.3, QGIS's 3 mm), "placement"?: "ring"|"rings"|"grid" (displacement: a group's points on one ring around its middle, on rings around its center symbol, or on a grid; default "ring"), "ring"?: colour|bool|null (displacement: the ring's, or a grid's lines', colour, default #7d7d7d; true: shown, in that colour when it was off; false or null: none), "ringWidth"?: points (1/96 inch; displacement: 0 to 20, default 1.5, QGIS's 0.4 mm), "gap"?: points (1/96 inch; displacement: more room between the middle and the ring, or between a grid's places; 0 to 100, default 0), "center"?: colour|bool|null (displacement: the center symbol's fill, a circle at the group's middle, default red; true: shown, in red when it was off; false or null: none), "centerSize"?: points (1/96 inch; displacement: the center symbol's diameter, 0 to 100, default 7.6, QGIS's 2 mm), "centerOutline"?: colour|bool|null (displacement: the center symbol's outline, default #232323; true: shown, dark grey when it was off; false or null: none, and a center clear with none draws nothing but keeps its room), "symbolSize"?: points (1/96 inch; cluster: its circle's diameter; 4 to 100, default 15.1, QGIS's 4 mm), "fill"?: colour|null (cluster: its circle's fill; null: its points' own colour where they all have one, else the layer's first symbol's), "outline"?: colour (cluster: its circle's outline, default #232323), "count"?: colour|bool|null (cluster: the colour the number of its points is written in, default white; false or null: none), "radius"?: (heatmap: the kernel's radius; 1 to 200 points of 1/96 inch, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points, of 1/96 inch, stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a weight that gives no number for any point is refused (said instead on a layer too large to read whole); a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap, cluster and displacement: a key left out keeps the layer's current setting (displacement switched to from clusters starts from their distance), except that "radiusUnit" given without "radius" and changing the unit takes that unit's default radius (20 points of 1/96 inch or 1000 metres), and a stored value out of range (a file edited by hand) is saved as drawn: a radius, distance, symbolSize, ringWidth, gap or centerSize held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation; a key of another shape (bins' "size", a heat map's, clusters' or displacement's keys, which "none" or no "shape" doesn't take either), given other than null, is refused)"#,
         ),
         C::new("layer.extrusion", "Layer Extrusion", "Style › Extrusion", extrusion)
             .roles(&[])
@@ -597,7 +805,7 @@ fn display_filters(s: &mut Session, p: &Value) -> CmdResult {
     super::at_most("filters", "a layer", list, 50)?;
     for v in list {
         let w = v.get("where").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).ok_or("each filter has a where clause")?;
-        rustgis_data::query::parse(w, ds)?;
+        rustgis_data::query::parse_with_diagnostics(w, ds)?;
         let scale = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
         filters.push(DisplayFilter {
             name: super::within("name", "a display filter's name", v.get("name").and_then(Value::as_str).unwrap_or("Filter"), 100)?,
@@ -851,6 +1059,30 @@ fn mask_layer<'a>(map: &'a rustgis_map::Map, name: &str, values: bool, id: Optio
         Some(other) if values => Ok(other),
         _ => Err("a layer can't mask itself".into()),
     }
+}
+
+/// A tile layer's `mask` (#2530), checked as `layer.mask` checks a polygon mask: `None` when it is
+/// left out, `Some(None)` for null or "" (no mask), the polygon layer's own name otherwise. A
+/// raster's values don't mask a tile layer.
+pub(super) fn tile_mask(map: &rustgis_map::Map, p: &Value) -> Result<Option<Option<String>>, String> {
+    match p.get("mask") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(n)) if n.trim().is_empty() => Ok(Some(None)),
+        Some(Value::String(n)) => Ok(Some(Some(mask_layer(map, n, false, None)?.name.clone()))),
+        Some(_) => Err("a tile layer's mask is a polygon layer's name, or null for none".into()),
+    }
+}
+
+/// The layer a tile layer's `mask` names (#2530), bound as `layer.mask` binds a polygon mask's.
+pub(super) fn tile_mask_inputs(map: &rustgis_map::Map, p: &Value, inputs: &mut super::Inputs) -> Result<(), String> {
+    let Some(name) = ps(p, "mask").filter(|n| !n.trim().is_empty()) else { return Ok(()) };
+    if map.layer_by_name(name).is_some() {
+        inputs.extend(super::Inputs::layers([(map, mask_layer(map, name, false, None)?)]));
+    } else {
+        inputs.extend(super::Inputs::named(map, [name])?);
+    }
+    Ok(())
 }
 
 /// Resolves and validates the literal mask against the actual execution map: a polygon layer's

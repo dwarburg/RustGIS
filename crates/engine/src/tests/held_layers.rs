@@ -722,8 +722,9 @@ fn a_held_layer_is_rasterized_alike() {
     );
     assert_eq!(a, b);
     // And the same cells: every value, the no-data ones too.
-    let [ga, gb] = [(&ss[0], &a), (&ss[1], &b)]
-        .map(|(s, v)| s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap());
+    let [ga, gb] = [(&ss[0], &a), (&ss[1], &b)].map(|(s, v)| {
+        s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").cloned().unwrap()
+    });
     assert_eq!((ga.width, ga.height), (gb.width, gb.height));
     let cells = |g: &rustgis_data::raster::Raster| {
         (0..g.height)
@@ -756,7 +757,8 @@ fn an_interpolation_extent_naming_a_held_layer_takes_its_box() {
     for tool in ["idwInterpolation", "kriging"] {
         let p = json!({"tool": tool, "params": {"input": "Wells", "field": "n", "extent": "Parcels", "pixelSize": 0.001, "output": tool}});
         run_both(&mut ss, "gp.run", &p);
-        let [a, b] = [&ss[0], &ss[1]].map(|s| s.map().layer_by_name(tool).unwrap().raster.as_ref().unwrap().data.clone().unwrap());
+        let [a, b] = [&ss[0], &ss[1]]
+            .map(|s| s.map().layer_by_name(tool).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").cloned().unwrap());
         // Parcels reach 11.5..11.525 east, 48.7..48.725 north: 25 cells across, or 26 where the
         // division lands a hair past 25.
         assert_eq!(a.crs, Crs::LonLat, "{tool}");
@@ -842,8 +844,9 @@ fn a_held_layer_feeds_other_layers_alike() {
     // Cells off the wells' box's edges (the held layer's is a hair larger: see the extent above).
     let [a, b] =
         run_both(&mut ss, "analysis.interpolate", &json!({"layer": "Wells", "field": "n", "cellSize": 0.0015, "crs": "EPSG:4326"}));
-    let grid =
-        |s: &Session, v: &Value| s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let grid = |s: &Session, v: &Value| {
+        s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").cloned().unwrap()
+    };
     let (ga, gb) = (grid(&ss[0], &a), grid(&ss[1], &b));
     assert_eq!((ga.width, ga.height), (gb.width, gb.height));
     let [va, vb] = [&ga, &gb].map(|g| {
@@ -963,7 +966,11 @@ fn a_sync_leaves_a_source_feature_it_cant_place_as_stored() {
     // A feature of the area moved in the source to such a place can't be compared: refused,
     // naming it.
     let id = wells.features.row(0).unwrap().id();
-    s.map_mut().layers.iter_mut().find(|l| l.name == "Wells").unwrap().dataset.features.set_geometry(0, Some(far));
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Wells").unwrap().dataset.features.set_geometry(
+        0,
+        Some(far),
+        &mut rustgis_data::ZmDrops::default(),
+    );
     let returned = s.project.maps.iter().find(|m| m.name == "Field (offline)").unwrap().clone();
     let e = crate::cmd::workspace::sync_area(&mut s, ai, &returned, "").unwrap_err();
     assert!(e.contains(&format!("feature {id} has a place in")) && e.contains("can't be compared"), "{e}");
@@ -1100,7 +1107,7 @@ fn a_held_layers_undrawable_features_are_said_once() {
 /// Every cell of a raster layer named in a command's answer.
 fn raster_cells(s: &Session, answer: &Value) -> (u32, u32, Vec<Option<f32>>) {
     let id = answer["layer"].as_u64().unwrap_or_else(|| panic!("no layer in {answer}")) as u32;
-    let g = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let g = s.map().layer(id).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").cloned().unwrap();
     let cells =
         (0..g.height).flat_map(|y| (0..g.width).map(move |x| (x, y))).map(|(x, y)| g.value(0, i64::from(x), i64::from(y))).collect();
     (g.width, g.height, cells)
@@ -1772,7 +1779,11 @@ fn a_lonlat_join_only_converts_geometry_it_uses() {
     let mut degrees = s.project.tables.iter().find(|t| t.id == table).unwrap().dataset.clone();
     degrees.name = "Owners in degrees".into();
     degrees.held_in = Crs::Epsg(4258);
-    degrees.features.set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(11.5, 48.7), Coord::new(11.6, 48.7)]])));
+    degrees.features.set_geometry(
+        0,
+        Some(Geometry::Line(vec![vec![Coord::new(11.5, 48.7), Coord::new(11.6, 48.7)]])),
+        &mut rustgis_data::ZmDrops::default(),
+    );
     s.map_mut().add_dataset(degrees);
     for (target, source, name, output) in [
         (json!(table), json!(table), "Owners", "Self join"),
@@ -2296,7 +2307,7 @@ fn add_in(s: &mut Session, name: &str, kind: GeometryType, geoms: Vec<Geometry>,
 /// A raster layer's grid.
 fn grid_of(s: &Session, layer: &str) -> std::sync::Arc<rustgis_data::raster::Raster> {
     let l = s.map().layer_by_name(layer).unwrap_or_else(|| panic!("no layer {layer}"));
-    l.raster.as_ref().and_then(|r| r.data.clone()).unwrap_or_else(|| panic!("{layer} is no raster"))
+    l.raster.as_ref().and_then(|r| r.preview_ok("test fixture").cloned()).unwrap_or_else(|| panic!("{layer} is no raster"))
 }
 
 /// IDW, Kriging and Kernel Density make their grid in the system a layer is held in from its own
@@ -2648,6 +2659,88 @@ fn a_spectral_zone_reads_every_part() {
     assert_eq!(read["pixels"], 200, "{read}");
 }
 
+#[test]
+fn rasterize_template_budget_refusal_keeps_code_and_layer_context() {
+    use rustgis_data::error::ErrorCode;
+    use rustgis_data::raster::{ColorHint, GeoTransform, Raster};
+    let mut s = Session::new(Project::default());
+    let ring =
+        [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (0.0, 0.0)].map(|(x, y)| Coord::new(500_000.0 + x, 5_000_000.0 + y)).to_vec();
+    add_in(&mut s, "Polygons", GeometryType::Polygon, vec![Geometry::Polygon(vec![vec![ring]])], UTM);
+    let template = Raster::new(
+        "grid",
+        2,
+        2,
+        vec![vec![1.0; 4]],
+        GeoTransform { origin_x: 500_000.0, origin_y: 5_000_002.0, pixel_width: 1.0, pixel_height: -1.0 },
+        UTM,
+        None,
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    // Only template metadata is consumed: stand in for a grid loaded before the budget fell.
+    let mut large_header = template.clone();
+    large_header.width = u32::MAX;
+    large_header.height = u32::MAX;
+    s.map_mut().add_raster("Large grid", rustgis_map::RasterLayer::from_path(large_header, "large.tif"));
+    let before = s.map().layers.len();
+    let depth = s.undo_depth();
+    let e = s.run("raster.rasterize", &json!({"layer":"Polygons", "grid":"Large grid", "value":5, "nodata":0})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::MemoryBudgetExceeded), "{e}");
+    assert!(e.contains("Polygons") && e.contains("larger cell size"), "{e}");
+    assert_eq!(s.map().layers.len(), before);
+    assert_eq!(s.undo_depth(), depth);
+    s.map_mut().add_raster("Small grid", rustgis_map::RasterLayer::from_path(template, "small.tif"));
+    s.run("raster.rasterize", &json!({"layer":"Polygons", "grid":"Small grid", "value":5, "nodata":0, "name":"Burned"})).unwrap();
+    assert_eq!(grid_of(&s, "Burned").bands[0].data.as_slice(), &[5.0; 4]);
+}
+
+#[test]
+fn workspace_budget_refusal_keeps_quantities_and_separates_crs_context() {
+    use rustgis_data::error::ErrorCode;
+    use rustgis_data::raster::{ColorHint, GeoTransform, Raster};
+    let mut s = Session::new(Project::default());
+    for (name, offset) in [("West", 0.0), ("East", 1000.0)] {
+        let r = Raster::new(
+            name,
+            2,
+            2,
+            vec![vec![1.0; 4]],
+            GeoTransform { origin_x: 500_000.0 + offset, origin_y: 5_000_002.0 + offset, pixel_width: 0.001, pixel_height: -0.001 },
+            UTM,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        s.map_mut().add_raster(name, rustgis_map::RasterLayer::from_path(r, format!("{name}.tif")));
+    }
+    s.run("imagery.workspace", &json!({"kind":"ortho", "name":"Survey", "images":["West","East"]})).unwrap();
+    let depth = s.undo_depth();
+    let before = s.map().layers.len();
+    let e = s.run("imagery.mosaic", &json!({"name":"Survey"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::MemoryBudgetExceeded), "{e}");
+    let (primary, context) = e.split_once("\n\n").unwrap();
+    assert!(primary.contains("Requested grid:") && primary.contains("workspace options"), "{e}");
+    let allowed = primary
+        .lines()
+        .find_map(|line| line.strip_prefix("Allowed cell count: "))
+        .unwrap()
+        .trim_end_matches(" cells")
+        .replace(',', "")
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(allowed, rustgis_analysis::rasterops::max_pixels() / 2);
+    assert!(!primary.contains("EPSG:"), "{e}");
+    assert!(context.contains("EPSG:32632"), "{e}");
+    assert_eq!(s.map().layers.len(), before);
+    assert_eq!(s.undo_depth(), depth);
+    s.run("imagery.workspaceOptions", &json!({"name":"Survey","crs":"EPSG:32632","cellSize":500})).unwrap();
+    s.run("imagery.mosaic", &json!({"name":"Survey"})).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1);
+}
+
 /// Rasterize's default grid in another system takes in the polygons as they are burned, by the
 /// direct operation: a 5 cm square held in Gauss-Krüger zone 3 (DHDN), burned onto 1 cm cells in
 /// ETRS89 / UTM 32N, lands 0.44 m from where the route through WGS 84 puts it, so a grid sized
@@ -2864,6 +2957,13 @@ fn a_held_layers_points_and_networks_work_in_its_own_system() {
         assert_eq!((wells.value(r, fx).as_f64(), wells.value(r, fy).as_f64()), (Some(held[0].x), Some(held[0].y)), "well {r}");
     }
     assert!(field_numbers(&ss[0], "Wells", "point_x").iter().all(|x| (11.5..11.53).contains(x)), "degrees in longitude/latitude");
+    let trace = json!({"network":"Roads","starts":"Wells","direction":"connected","snapDistance":2000});
+    let [a, b] = run_both(&mut ss, "gp.run", &json!({"tool":"traceNetwork","params":trace}));
+    assert_eq!(a["messages"], b["messages"]);
+    assert_eq!(ss[1].map().layer_by_name("Roads_Trace").unwrap().dataset.coord_crs(), UTM);
+    let [a, b] = ss.each_ref().map(|s| field_numbers(s, "Roads_Trace", "length"));
+    assert_eq!(a.len(), 1);
+    assert!((a[0] - b[0]).abs() < 0.01);
     let p = json!({"network": "Roads", "facilities": "Wells", "breaks": "0.5, 1", "snapDistance": 2000});
     let [a, b] = run_both(&mut ss, "gp.run", &json!({"tool": "serviceArea", "params": p}));
     assert_eq!(a["messages"], b["messages"]);
@@ -3007,4 +3107,38 @@ fn a_covering_layers_conversion_is_said() {
         1,
         "the covering layer named once: {fell_back:?}"
     );
+}
+
+/// Tiny inputs ask for a grid far beyond the plan, before any output is allocated.
+#[test]
+fn interpolation_memory_budget_codes_reach_session_diagnostics() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = session(UTM);
+    add_in(
+        &mut s,
+        "Samples",
+        GeometryType::Point,
+        vec![Geometry::Point(Coord::new(500_000.0, 5_000_000.0)), Geometry::Point(Coord::new(501_000.0, 5_001_000.0))],
+        UTM,
+    );
+    for tool in ["idwInterpolation", "kriging", "kernelDensity"] {
+        s.diagnostics.clear();
+        let error = s
+            .run(
+                "gp.run",
+                &json!({"tool": tool, "params": {
+                    "input": "Samples", "field": "v", "pixelSize": 0.001,
+                    "radius": 100, "output": "TooBig"
+                }}),
+            )
+            .unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::MemoryBudgetExceeded), "{tool}: {error}");
+        let records = s.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(ErrorCode::from_message(&record.message), Some(ErrorCode::MemoryBudgetExceeded), "{tool}: {}", record.message);
+        assert!(record.message.contains("Requested grid: "), "{tool}: {}", record.message);
+        assert!(record.message.contains("\nAllowed cell count: "), "{tool}: {}", record.message);
+        assert!(record.message.contains("Use a larger cell size or a smaller extent."), "{tool}: {}", record.message);
+        assert!(s.map().layer_by_name("TooBig").is_none());
+    }
 }

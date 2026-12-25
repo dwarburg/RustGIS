@@ -122,7 +122,8 @@
         {
           "enum": [
             "LonLat",
-            "WebMercator"
+            "WebMercator",
+            "Engineering"
           ],
           "type": "string"
         },
@@ -172,6 +173,18 @@
           "type": "object"
         }
       ]
+    },
+    "CrsBlock": {
+      "description": "What a dataset records of its heights' vertical coordinate system: its PROJJSON, or that the\nfile didn't give one.",
+      "properties": {
+        "vertical": {
+          "$ref": "#/$defs/SavedVertical"
+        }
+      },
+      "required": [
+        "vertical"
+      ],
+      "type": "object"
     },
     "Date": {
       "description": "A calendar day as ISO 8601 text (YYYY-MM-DD), years 1 to 9999, maybe with spaces around it. The pattern can't tell a day that doesn't exist (2026-02-30); the reader refuses it.",
@@ -235,6 +248,34 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "m": {
+          "description": "The measure (M) of each vertex, as `z` gives the heights.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "z": {
+          "description": "The height (Z) of each vertex of the geometry, in the order the geometry lists them;\n`null` for a vertex without one. Absent when the feature has no heights. A project that\nhas one requires `feature-heights`.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -825,6 +866,22 @@
       ],
       "type": "object"
     },
+    "SavedVertical": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UnknownWord"
+        },
+        {
+          "additionalProperties": true,
+          "description": "A PROJJSON `VerticalCRS` (PROJJSON v0.7).",
+          "type": "object"
+        },
+        {
+          "description": "A word a later release may give, kept as it is.",
+          "type": "string"
+        }
+      ]
+    },
     "StyleItem": {
       "description": "A saved style: a layer's symbology and labels.",
       "properties": {
@@ -868,12 +925,32 @@
           ],
           "default": null
         },
+        "crs_block": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrsBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The vertical system of its heights (`Dataset::crs_block`)."
+        },
         "crs_incomplete": {
           "default": false,
           "type": "boolean"
         },
         "dbf_encoding": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "definition_query": {
+          "default": null,
+          "description": "SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).",
           "type": [
             "string",
             "null"
@@ -915,6 +992,11 @@
         },
         "name": {
           "type": "string"
+        },
+        "polygon_on_left": {
+          "default": false,
+          "description": "Its source says each polygon lies on the left of its rings (`Dataset::polygon_on_left`).",
+          "type": "boolean"
         },
         "source": {
           "default": null,
@@ -980,6 +1062,15 @@
         "command"
       ],
       "type": "object"
+    },
+    "UnknownWord": {
+      "oneOf": [
+        {
+          "const": "unknown",
+          "description": "Heights in a vertical system the file didn't give.",
+          "type": "string"
+        }
+      ]
     },
     "Value": {
       "oneOf": [
@@ -1090,7 +1181,7 @@
       "description": "The project's coordinate system (#2032 C3a): new maps are drawn in it, when a map can be,\nand new empty layers hold their coordinates in it. Maps and layers already in the project\nkeep theirs. `None`: new maps in Web Mercator and new layers in longitude/latitude, as\nbefore there was one. Saved with [`PROJECT_CRS`], which an older reader refuses rather\nthan saving the project again without it."
     },
     "crs_from_first_layer": {
-      "description": "While the project has no coordinate system, the first layer added with one of its own\ngives it its system ([`Project::coordinate_system`]). Off by default.",
+      "description": "While the project has no coordinate system, the first layer added with one of its own\ngives it its system ([`Project::coordinate_system`]), and an empty map still in Web\nMercator is drawn in it. On for a new project ([`Project::new`]); off for one saved\nwithout it, which keeps what it saved. Saved with [`PROJECT_CRS`] only once the project\nhas a system: until then, it changes nothing an older reader draws, holds or saves.",
       "type": "boolean"
     },
     "data_stores": {
@@ -1267,6 +1358,8 @@
           "tile-style-file",
           "field-origin",
           "slope-percent",
+          "terrain-method",
+          "terrain-edges",
           "shaded-relief-light",
           "table-export-order",
           "tabulate-intersection-unit",
@@ -1278,11 +1371,15 @@
           "graticule-mgrs",
           "graticule-on-top",
           "graticule-color",
+          "snapping-modes",
           "raster-shared-files",
           "ascii-grid-crs",
+          "geotiff-crs",
+          "grads-undef-kept",
           "layout-element-ink",
           "layout-element-wrap",
           "layout-text-block",
+          "layout-text-justify",
           "layout-chart-data",
           "layout-chart-look",
           "layout-chart-classes",
@@ -1291,10 +1388,12 @@
           "layout-chart-outline",
           "layout-chart-treemap",
           "layout-chart-percent",
+          "layout-chart-range",
           "layout-table-look",
           "layout-table-rows",
           "layout-table-in-frame",
           "layout-colorbar-labels",
+          "layout-colorbar-classes",
           "layout-north-arrow-font",
           "layout-scale-bar-font",
           "layout-scale-bar-halo",
@@ -1322,11 +1421,20 @@
           "layout-frame-border",
           "layout-section",
           "layout-profile",
+          "layout-bivariate",
+          "layout-bivariate-shares",
           "native-coordinates",
+          "crs-block",
+          "polygon-on-left",
+          "feature-heights",
+          "engineering-crs",
           "layout-text-size",
           "layout-legend-fit",
           "layout-legend-class-labels",
           "layout-legend-hidden-classes",
+          "layout-legend-headings",
+          "layout-legend-class-titles",
+          "layout-legend-patches",
           "layout-legend-counts",
           "layout-legend-subtitle",
           "layout-legend-patch-size",
@@ -1338,8 +1446,10 @@
           "layout-legend-nested-sizes",
           "layout-extent-indicators",
           "layout-extent-numbers",
+          "layout-map-graticule",
           "layout-extent-fill",
           "layout-frame-layer-shape",
+          "layout-frame-shape-buffer",
           "layout-legend-order",
           "layout-legend-column-breaks",
           "layout-legend-one-row",
@@ -1347,6 +1457,8 @@
           "dbf-encoding",
           "lidar-crs-override",
           "parquet-columns",
+          "parquet-crs-override",
+          "parquet-geometry-column",
           "layout-scale-bar-details",
           "label-guide",
           "label-weight",
@@ -1358,14 +1470,26 @@
           "label-stack",
           "label-shrink",
           "label-overrun",
+          "label-repel",
+          "label-repel-breaks",
+          "label-callout-from",
+          "label-priority",
+          "label-callout-line",
           "layer-raster-mask",
           "layer-shadow",
           "layer-glow",
+          "layer-tone",
+          "layer-tone-mask",
           "layer-credit",
+          "attention-exclusions",
           "unique-keep-order",
           "classes-switched-off",
           "fill-levels",
+          "line-arrows",
           "tile-resampling",
+          "tile-mask",
+          "earth-engine-source",
+          "earth-engine-composite",
           "layout-page-color",
           "layout-day-first-date",
           "layout-publication-language",
@@ -1390,7 +1514,11 @@
           "heat-map",
           "raster-relief-preset",
           "raster-scaled",
+          "scan-exif",
+          "scan-fit",
           "point-clusters",
+          "features-merged",
+          "polygons-inverted",
           "layout-element-anchor",
           "point-displacement",
           "displacement-centre-outline",
@@ -1398,11 +1526,18 @@
           "raster-class-style",
           "raster-classify-manual",
           "layout-element-shadow",
-          "layout-ellipse-shadow"
+          "layout-ellipse-shadow",
+          "layout-frame-picture-text-shadow",
+          "keyframe-turn",
+          "shaded-relief-z-scaling",
+          "empty-group-order",
+          "table-definition-query",
+          "shaded-relief-tones",
+          "layout-picture-clip"
         ],
         "type": "string"
       },
-      "maxItems": 256,
+      "maxItems": 512,
       "type": [
         "array",
         "null"
@@ -1477,6 +1612,8 @@
     "tile-style-file",
     "field-origin",
     "slope-percent",
+    "terrain-method",
+    "terrain-edges",
     "shaded-relief-light",
     "table-export-order",
     "tabulate-intersection-unit",
@@ -1488,11 +1625,15 @@
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "snapping-modes",
     "raster-shared-files",
     "ascii-grid-crs",
+    "geotiff-crs",
+    "grads-undef-kept",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
+    "layout-text-justify",
     "layout-chart-data",
     "layout-chart-look",
     "layout-chart-classes",
@@ -1501,10 +1642,12 @@
     "layout-chart-outline",
     "layout-chart-treemap",
     "layout-chart-percent",
+    "layout-chart-range",
     "layout-table-look",
     "layout-table-rows",
     "layout-table-in-frame",
     "layout-colorbar-labels",
+    "layout-colorbar-classes",
     "layout-north-arrow-font",
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
@@ -1532,11 +1675,20 @@
     "layout-frame-border",
     "layout-section",
     "layout-profile",
+    "layout-bivariate",
+    "layout-bivariate-shares",
     "native-coordinates",
+    "crs-block",
+    "polygon-on-left",
+    "feature-heights",
+    "engineering-crs",
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-hidden-classes",
+    "layout-legend-headings",
+    "layout-legend-class-titles",
+    "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
@@ -1548,8 +1700,10 @@
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
+    "layout-map-graticule",
     "layout-extent-fill",
     "layout-frame-layer-shape",
+    "layout-frame-shape-buffer",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",
@@ -1557,6 +1711,8 @@
     "dbf-encoding",
     "lidar-crs-override",
     "parquet-columns",
+    "parquet-crs-override",
+    "parquet-geometry-column",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -1568,14 +1724,26 @@
     "label-stack",
     "label-shrink",
     "label-overrun",
+    "label-repel",
+    "label-repel-breaks",
+    "label-callout-from",
+    "label-priority",
+    "label-callout-line",
     "layer-raster-mask",
     "layer-shadow",
     "layer-glow",
+    "layer-tone",
+    "layer-tone-mask",
     "layer-credit",
+    "attention-exclusions",
     "unique-keep-order",
     "classes-switched-off",
     "fill-levels",
+    "line-arrows",
     "tile-resampling",
+    "tile-mask",
+    "earth-engine-source",
+    "earth-engine-composite",
     "layout-page-color",
     "layout-day-first-date",
     "layout-publication-language",
@@ -1600,7 +1768,11 @@
     "heat-map",
     "raster-relief-preset",
     "raster-scaled",
+    "scan-exif",
+    "scan-fit",
     "point-clusters",
+    "features-merged",
+    "polygons-inverted",
     "layout-element-anchor",
     "point-displacement",
     "displacement-centre-outline",
@@ -1608,7 +1780,14 @@
     "raster-class-style",
     "raster-classify-manual",
     "layout-element-shadow",
-    "layout-ellipse-shadow"
+    "layout-ellipse-shadow",
+    "layout-frame-picture-text-shadow",
+    "keyframe-turn",
+    "shaded-relief-z-scaling",
+    "empty-group-order",
+    "table-definition-query",
+    "shaded-relief-tones",
+    "layout-picture-clip"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

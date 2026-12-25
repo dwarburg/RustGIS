@@ -29,12 +29,16 @@ use std::path::Path;
 
 /// The largest table read (its `.gdbtable` is read whole).
 pub const MAX_TABLE_BYTES: usize = if cfg!(target_arch = "wasm32") { 512 << 20 } else { 2 << 30 };
-/// Most tables read from one geodatabase.
+/// Most tables read from one geodatabase; those past it are said ([`cut_to_limit`]).
 const MAX_TABLES: usize = 512;
+/// Most names the notice of the tables past [`MAX_TABLES`] gives; the rest are counted.
+const NAMED_PAST_LIMIT: usize = 5;
 /// Most fields a table may have.
 const MAX_FIELDS: usize = 4096;
 /// Most parts and points one geometry may have (its blob's length bounds them first).
 const MAX_PARTS: u64 = 1 << 24;
+/// The `GDB_Items` type of a network dataset.
+const NETWORK_DATASET: &str = "{7771FC7D-A38B-4FD3-8225-639D17E9A131}";
 /// Most faces of one multipatch merged into its footprint; beyond, its outline is its points' hull.
 const MAX_FACES: usize = 200_000;
 /// Most faces merged for one table, whatever its rows ask: past it, multipatches are hulls, so a
@@ -54,6 +58,14 @@ pub struct Read {
     pub layers: Vec<(Dataset, ReadReport)>,
     pub unread: Vec<(String, String)>,
     pub rasters: Vec<String>,
+    /// The tables refused because a file of theirs isn't a regular file (by name, with why): not
+    /// for GDAL, whose open would wait on that file just the same.
+    pub refused: Vec<(String, String)>,
+    /// The tables inside a feature dataset, each with its dataset's name, in catalog order.
+    pub feature_datasets: Vec<(String, String)>,
+    /// What the geodatabase as a whole lost or couldn't read: the tables past the first 512 left
+    /// out; its item definitions, when a table was read without them.
+    pub notes: Vec<crate::loss::Note>,
 }
 
 /// One dataset in a File Geodatabase's catalog: its name and whether it is a raster dataset.
@@ -93,22 +105,66 @@ fn read_catalog(dir: &Path) -> Result<Vec<(u64, String, Option<f64>, usize)>> {
     catalog(name, &read("a00000001.gdbtable")?, &read("a00000001.gdbtablx")?)
 }
 
-/// The feature classes, tables and raster datasets of a geodatabase folder, from its catalog alone
-/// (leaving out `GDB_…` bookkeeping and raster datasets' internal `fras_…` storage tables).
-pub fn list(dir: &Path) -> Result<Vec<LayerEntry>> {
-    Ok(own_tables(read_catalog(dir)?).into_iter().map(|t| LayerEntry { name: t.name, raster: t.raster }).collect())
+/// What [`list`] gives: the datasets listed and, when some past the first 512 were left out, how
+/// many, with the note that says them.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub entries: Vec<LayerEntry>,
+    pub past_limit: Option<(usize, crate::loss::Note)>,
+    /// What the item definitions say of the geodatabase's contents: its feature datasets, the
+    /// entries listed that they define, then its network datasets and topologies.
+    pub items: Vec<CatalogItem>,
+    /// Non-layer items (empty feature datasets, network datasets, topologies) past [`MAX_TABLES`]
+    /// left out of `items`, with the note that says them.
+    pub items_past_limit: Option<(usize, crate::loss::Note)>,
+    /// The internal tables of its network datasets, which aren't in `entries`.
+    pub internal: Vec<String>,
 }
 
-/// The names of a geodatabase folder's feature classes, tables and raster datasets, from its
-/// catalog alone (leaving out `GDB_…` bookkeeping and raster datasets' internal `fras_…` storage
-/// tables).
-pub fn layers(dir: &Path) -> Result<Vec<String>> {
-    Ok(list(dir)?.into_iter().map(|e| e.name).collect())
+/// One item of a File Geodatabase as its item definitions describe it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogItem {
+    pub name: String,
+    /// `featureDataset`, `featureClass`, `table`, `rasterDataset`, `networkDataset` or `topology`.
+    pub kind: &'static str,
+    /// The feature dataset it is in.
+    pub dataset: Option<String>,
+}
+
+/// The feature classes, tables and raster datasets of a geodatabase folder, from its catalog and
+/// its item definitions (leaving out `GDB_…` bookkeeping, raster datasets' internal `fras_…` storage
+/// tables and a network dataset's internal tables), up to the first 512: those past it are
+/// counted, with the note that says them, for the caller to say.
+pub fn list(dir: &Path) -> Result<Listing> {
+    let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("geodatabase");
+    let listed = read_catalog(dir)?;
+    // Definitions that can't be read leave the listing as the catalog has it: reading says why.
+    let items = load_items(&listed, &|file: &str| read_file(dir, file)).items;
+    let lookup = Lookup::new(&items);
+    let mut tables = own_tables(listed);
+    let internal = take_internal(&mut tables, &lookup);
+    let past_limit = cut_to_limit(name, &mut tables, "listed");
+    let entries: Vec<LayerEntry> = tables.into_iter().map(|t| LayerEntry { name: t.name, raster: t.raster }).collect();
+    let (items, items_past_limit) = catalog_items(name, &entries, &items, &lookup);
+    Ok(Listing { entries, past_limit, items, items_past_limit, internal })
+}
+
+/// What [`read`] says of the table `layer` names when it is one a network dataset keeps for
+/// itself, for a caller that reads it another way (GDAL).
+pub fn internal_table_note(dir: &Path, layer: &str) -> Option<crate::loss::Note> {
+    let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("geodatabase");
+    let internal = list(dir).ok()?.internal;
+    internal.iter().find(|t| t.eq_ignore_ascii_case(layer)).map(|table| internal_note(name, table))
+}
+
+fn internal_note(name: &str, table: &str) -> crate::loss::Note {
+    crate::loss::Note::plain(format!("{name}: {} is an internal table of a network dataset", crate::loss::shown(table)))
 }
 
 /// Resolves a raster dataset in a geodatabase folder (`layer` by name, ignoring case, or by one of
-/// its `fras_*` storage tables; the first raster when `None`) and returns its catalog name and the
-/// sorted `aXXXXXXXX.gdbtable` / `aXXXXXXXX.gdbtablx` file names belonging to that raster.
+/// its `fras_*` storage tables, wherever it is in the catalog; the first raster when `None`) and
+/// returns its catalog name and the sorted `aXXXXXXXX.gdbtable` / `aXXXXXXXX.gdbtablx` file names
+/// belonging to that raster.
 pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
     let listed = read_catalog(dir)?;
     let tables = own_tables(listed.clone());
@@ -127,8 +183,10 @@ pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
                 if rasters.is_empty() {
                     DataError::Format(format!("no raster dataset '{l}'"))
                 } else {
-                    let names: Vec<&str> = rasters.iter().map(|r| r.name.as_str()).collect();
-                    DataError::Format(format!("no raster dataset '{l}' (it has: {})", names.join(", ")))
+                    // The first 12, as other notices name datasets.
+                    let names: Vec<String> = rasters.iter().take(12).map(|r| crate::loss::shown(&r.name)).collect();
+                    let more = if rasters.len() > 12 { format!(" and {} more", rasters.len() - 12) } else { String::new() };
+                    DataError::Format(format!("no raster dataset '{l}' (it has: {}{more})", names.join(", ")))
                 }
             })?,
         None => rasters.first().copied().ok_or_else(|| DataError::Format("no raster datasets in this File Geodatabase".into()))?,
@@ -154,16 +212,94 @@ pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
     Ok(RasterFiles { name: chosen.name.clone(), files, others })
 }
 
-/// One file of a geodatabase folder, `None` when it isn't there; one past [`MAX_TABLE_BYTES`] is
-/// refused before it is read.
-fn read_file(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
-    let path = dir.join(file);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() > MAX_TABLE_BYTES as u64 => Err(DataError::Unsupported(format!("{file} is too large to read here"))),
-        Ok(_) => Ok(Some(crate::provenance::read(&path)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+/// Why the table files `file`.gdbtable and `file`.gdbtablx can't be read when `t` (the first) or `x`
+/// (the second) is missing.
+fn missing_files(file: &str, t: bool, x: bool) -> String {
+    match (t, x) {
+        (true, false) => format!("its file {file}.gdbtable is missing"),
+        (false, true) => format!("its file {file}.gdbtablx is missing"),
+        _ => format!("its files {file}.gdbtable and {file}.gdbtablx are missing"),
     }
+}
+
+/// Why `file`, a file of a geodatabase folder that isn't a regular file, isn't read: [`read_file`]
+/// says it, and [`read`] knows the refusal by it, to keep that table from GDAL.
+fn not_regular(file: &str) -> String {
+    format!("its file {file} isn't a regular file")
+}
+
+/// Whether `e` is [`read_file`]'s refusal of a geodatabase file that isn't a regular file: a caller
+/// doesn't hand that geodatabase to GDAL, whose open would wait on the file too.
+pub fn refuses(e: &DataError) -> bool {
+    matches!(e, DataError::Format(text) if text.starts_with("its file ") && text.ends_with(" isn't a regular file"))
+}
+
+/// The first file of geodatabase folder `dir`, by name, that GDAL may open but that isn't a regular
+/// file (a named pipe, a device, a folder named like a table file), said as [`read_file`] says it;
+/// `None` when there is none or `dir` can't be listed. GDAL isn't given that folder: its open would
+/// wait on a pipe (#4585). A `.gdb` path that is itself such a file is named the same.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn special_file(dir: &Path) -> Option<String> {
+    let table_file = |name: &str| {
+        let b = name.as_bytes();
+        b.len() > 10 && b[0] == b'a' && b[1..9].iter().all(u8::is_ascii_hexdigit) && b[9] == b'.'
+    };
+    let itself = std::fs::metadata(dir).ok()?;
+    if !itself.is_dir() && !itself.is_file() {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Some(not_regular(&crate::loss::shown(&name)));
+    }
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // The listing gives each entry's type without opening it; only a link is followed.
+            let kind = entry.file_type().ok()?;
+            let (file, folder) = if kind.is_symlink() {
+                let meta = std::fs::metadata(entry.path()).ok()?;
+                (meta.is_file(), meta.is_dir())
+            } else {
+                (kind.is_file(), kind.is_dir())
+            };
+            (!file && (!folder || table_file(&name))).then_some(name)
+        })
+        .collect();
+    found.sort();
+    found.first().map(|file| not_regular(&crate::loss::shown(file)))
+}
+
+/// One file of a geodatabase folder, `None` when it isn't there. One past [`MAX_TABLE_BYTES`], or
+/// one that isn't a regular file (a FIFO would wait for a writer), is refused before it is read;
+/// the handle opened is checked again, so a file swapped in between isn't read either.
+fn read_file(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let path = dir.join(file);
+    let not_regular = || DataError::Format(not_regular(file));
+    let too_large = || DataError::Unsupported(format!("{file} is too large to read here"));
+    let size = match std::fs::metadata(&path) {
+        Ok(m) if !m.is_file() => return Err(not_regular()),
+        Ok(m) if m.len() > MAX_TABLE_BYTES as u64 => return Err(too_large()),
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // Opened by path: checked under the thread's open guard first, as every read is.
+    crate::open_guard::check(&path)?;
+    let Some(handle) = crate::dbf::open_regular_file(&path)? else { return Err(not_regular()) };
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(size).map_err(|_| too_large())?).map_err(|_| too_large())?;
+    // Read to one byte past the limit, so a file that grew since is refused rather than cut. The
+    // input is recorded once: by its bytes when read, else by its handle.
+    if let Err(e) = (&handle).take(MAX_TABLE_BYTES as u64 + 1).read_to_end(&mut bytes) {
+        crate::provenance::opened(&path, &handle);
+        return Err(e.into());
+    }
+    if bytes.len() > MAX_TABLE_BYTES {
+        return Err(too_large());
+    }
+    crate::provenance::buffer(&path, &handle, &bytes);
+    Ok(Some(bytes))
 }
 
 /// A table the catalog lists that holds the geodatabase's data (not its `GDB_…` bookkeeping nor a
@@ -196,7 +332,8 @@ fn raster_companion_suffix(name: &str) -> Option<&str> {
 /// The tables the catalog lists that hold the geodatabase's data, not its own bookkeeping
 /// (`GDB_…`), not a raster dataset's internal `fras_…` storage tables, nor nothing at all: their
 /// number, name, whether they are compressed and whether they are a raster dataset. What
-/// [`layers`] lists and [`read`] reads (or says it can't).
+/// [`list`] lists and [`read`] reads (or says it can't), once [`cut_to_limit`] has kept the
+/// first [`MAX_TABLES`].
 fn own_tables(listed: Vec<(u64, String, Option<f64>, usize)>) -> Vec<OwnTable> {
     let candidates: Vec<(u64, String, bool, usize)> = listed
         .into_iter()
@@ -217,12 +354,206 @@ fn own_tables(listed: Vec<(u64, String, Option<f64>, usize)>) -> Vec<OwnTable> {
     candidates
         .into_iter()
         .filter(|(_, n, _, _)| !raster_companion_suffix(n).is_some_and(|s| rasters.contains(&s.to_ascii_lowercase())))
-        .take(MAX_TABLES)
         .map(|(row, name, compressed, name_unreadable)| {
             let raster = rasters.contains(&name.to_ascii_lowercase());
             OwnTable { row, name, compressed, raster, name_unreadable }
         })
         .collect()
+}
+
+/// Keeps the first [`MAX_TABLES`] of `tables`; past it, their count and the note that says them,
+/// by `name` (the geodatabase's), with the first few names: they aren't `done` ("read", "listed").
+fn cut_to_limit(name: &str, tables: &mut Vec<OwnTable>, done: &str) -> Option<(usize, crate::loss::Note)> {
+    if tables.len() <= MAX_TABLES {
+        return None;
+    }
+    let cut = tables.split_off(MAX_TABLES);
+    let mut names: Vec<String> = cut.iter().take(NAMED_PAST_LIMIT).map(|t| crate::loss::shown(&t.name)).collect();
+    if cut.len() > NAMED_PAST_LIMIT {
+        names.push(format!("{} more", cut.len() - NAMED_PAST_LIMIT));
+    }
+    let names = match names.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    let what = if cut.len() == 1 {
+        format!("1 dataset past the first {MAX_TABLES} isn't {done}")
+    } else {
+        format!("{} datasets past the first {MAX_TABLES} aren't {done}", cut.len())
+    };
+    let note = crate::loss::Note::loss(crate::loss::LossCode::DroppedOverLimit, format!("{name}: {what}: {names}"));
+    Some((cut.len(), note))
+}
+
+/// Whether `name` is `prefix`, a number, `_` and one of `suffixes` (ignoring case).
+fn numbered(name: &str, prefix: &str, suffixes: &[&str]) -> bool {
+    strip_ascii_prefix(name, prefix).and_then(|rest| rest.split_once('_')).is_some_and(|(id, suffix)| {
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && suffixes.iter().any(|s| s.eq_ignore_ascii_case(suffix))
+    })
+}
+
+/// What the item definitions say by name, gathered once: the rows of the catalog and of `GDB_Items`
+/// are the file's and may repeat by the million, so no table looks through the items.
+struct Lookup<'a> {
+    /// The definition of each class or table, by its name in lower case.
+    tables: std::collections::HashMap<String, &'a Item>,
+    /// Every name `GDB_Items` gives, in lower case.
+    named: std::collections::HashSet<String>,
+    /// Those of them in a feature dataset that holds a network dataset.
+    beside_network: std::collections::HashSet<String>,
+    /// Whether some item is a network dataset.
+    network: bool,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(items: &'a [Item]) -> Self {
+        let networks: std::collections::HashSet<String> =
+            items.iter().filter(|i| i.network).filter_map(|i| i.dataset.as_deref()).map(str::to_lowercase).collect();
+        let mut tables = std::collections::HashMap::new();
+        let mut named = std::collections::HashSet::new();
+        let mut beside_network = std::collections::HashSet::new();
+        // A domain of a table's name isn't its definition, and a relationship class is only when
+        // no class or table has the name.
+        for roots in [&["DEFeatureClassInfo", "DETableInfo", "DERasterDataset"][..], &["DERelationshipClassInfo"]] {
+            for item in items.iter().filter(|i| roots.contains(&i.root.as_str())) {
+                tables.entry(item.name.to_ascii_lowercase()).or_insert(item);
+            }
+        }
+        for item in items {
+            let name = item.name.to_ascii_lowercase();
+            if item.dataset.as_deref().is_some_and(|d| networks.contains(&d.to_lowercase())) {
+                beside_network.insert(name.clone());
+            }
+            named.insert(name);
+        }
+        Lookup { tables, named, beside_network, network: items.iter().any(|i| i.network) }
+    }
+
+    /// The definition of the class or table named `table`.
+    fn table(&self, table: &str) -> Option<&'a Item> {
+        self.tables.get(&table.to_ascii_lowercase()).copied()
+    }
+
+    /// Whether `table` is one a network dataset keeps for itself, which ArcGIS doesn't show: its
+    /// `N_<id>_…` tables, which `GDB_Items` doesn't name, and the dirty areas and objects
+    /// registered in `GDB_Items` under its feature dataset (as ArcGIS Pro writes them, #4514;
+    /// this assumes they are registered there). Only these names: another table `GDB_Items`
+    /// doesn't name may be the user's.
+    fn internal(&self, table: &str) -> bool {
+        if numbered(table, "N_", &["Desc", "Topology", "EdgeWeight", "JunctionWeight", "TurnWeight", "Props"]) {
+            return self.network && !self.named.contains(&table.to_ascii_lowercase());
+        }
+        numbered(table, "ND_", &["DirtyAreas", "DirtyObjects"]) && self.beside_network.contains(&table.to_ascii_lowercase())
+    }
+}
+
+/// Takes the network datasets' internal tables out of `tables`: their names.
+fn take_internal(tables: &mut Vec<OwnTable>, lookup: &Lookup) -> Vec<String> {
+    let mut internal = Vec::new();
+    tables.retain(|t| {
+        let out = !t.raster && lookup.internal(&t.name);
+        if out {
+            internal.push(t.name.clone());
+        }
+        !out
+    });
+    internal
+}
+
+/// What [`list`] says of each item: the feature datasets of what is listed, then those with
+/// nothing listed in them (at most [`MAX_TABLES`]), then `entries` as their definitions have them
+/// and the network datasets and topologies (at most [`MAX_TABLES`]). Any non-layer items past the
+/// limit are counted and returned with a [`crate::loss::LossCode::DroppedOverLimit`] note.
+fn catalog_items(
+    name: &str,
+    entries: &[LayerEntry],
+    items: &[Item],
+    lookup: &Lookup,
+) -> (Vec<CatalogItem>, Option<(usize, crate::loss::Note)>) {
+    let mut listed: Vec<CatalogItem> = entries
+        .iter()
+        .filter_map(|e| {
+            let item = lookup.table(&e.name)?;
+            let kind = match item.root.as_str() {
+                _ if e.raster => "rasterDataset",
+                "DEFeatureClassInfo" => "featureClass",
+                _ => "table",
+            };
+            Some(CatalogItem { name: e.name.clone(), kind, dataset: item.dataset.clone() })
+        })
+        .collect();
+    let others = items.iter().filter_map(|i| {
+        let kind = if i.network {
+            "networkDataset"
+        } else if i.root == "DETopology" {
+            "topology"
+        } else {
+            return None;
+        };
+        Some(CatalogItem { name: i.name.clone(), kind, dataset: i.dataset.clone() })
+    });
+    let mut cut_count = 0usize;
+    let mut cut_names: Vec<String> = Vec::new();
+    let mut kept_others = 0usize;
+    for item in others {
+        if kept_others < MAX_TABLES {
+            listed.push(item);
+            kept_others += 1;
+        } else {
+            if cut_names.len() < NAMED_PAST_LIMIT {
+                cut_names.push(crate::loss::shown(&item.name));
+            }
+            cut_count += 1;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<CatalogItem> = listed
+        .iter()
+        .filter_map(|i| i.dataset.as_ref())
+        .filter(|d| seen.insert(d.to_lowercase()))
+        .map(|d| CatalogItem { name: d.clone(), kind: "featureDataset", dataset: None })
+        .collect();
+    let mut kept_empty = 0usize;
+    for item in items.iter().filter(|i| i.root == "DEFeatureDataset") {
+        if !seen.insert(item.name.to_lowercase()) {
+            continue;
+        }
+        if kept_empty < MAX_TABLES {
+            out.push(CatalogItem { name: item.name.clone(), kind: "featureDataset", dataset: None });
+            kept_empty += 1;
+        } else {
+            if cut_names.len() < NAMED_PAST_LIMIT {
+                cut_names.push(crate::loss::shown(&item.name));
+            }
+            cut_count += 1;
+        }
+    }
+    out.extend(listed);
+    let past_limit = (cut_count > 0).then(|| {
+        if cut_count > cut_names.len() {
+            cut_names.push(format!("{} more", cut_count - cut_names.len()));
+        }
+        let names = match cut_names.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        let what = if cut_count == 1 {
+            format!("1 catalog item past the first {MAX_TABLES} isn't listed")
+        } else {
+            format!("{cut_count} catalog items past the first {MAX_TABLES} aren't listed")
+        };
+        (cut_count, crate::loss::Note::loss(crate::loss::LossCode::DroppedOverLimit, format!("{name}: {what}: {names}")))
+    });
+    (out, past_limit)
+}
+
+/// Whether `table` is the one `layer` names (ignoring case); a raster dataset also by one of its
+/// `fras_*` storage tables.
+fn named(table: &OwnTable, layer: &str) -> bool {
+    layer.eq_ignore_ascii_case(&table.name)
+        || (table.raster && raster_companion_suffix(layer).is_some_and(|s| s.eq_ignore_ascii_case(&table.name)))
 }
 
 /// Each table the system catalog lists: its number, name, storage (0: a table of its own;
@@ -264,52 +595,59 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
     let t = open("a00000001.gdbtable")?.ok_or_else(|| DataError::Format(format!("{name}: not a File Geodatabase (no system catalog)")))?;
     let x = open("a00000001.gdbtablx")?.ok_or_else(|| DataError::Format(format!("{name}: the system catalog has no row index")))?;
     let listed = catalog(name, &t, &x)?;
-    // What the item definitions say of each table, by its name.
-    let items = listed
-        .iter()
-        .find(|(_, n, _, _)| n == "GDB_Items")
-        .and_then(|(row, _, _, _)| {
-            let file = format!("a{row:08x}");
-            Some(items(&open(&format!("{file}.gdbtable")).ok()??, &open(&format!("{file}.gdbtablx")).ok()??))
-        })
-        .unwrap_or_default();
     let mut out = Read::default();
+    // What the item definitions say of each table, by its name. Definitions the catalog lists but
+    // that can't be read are said once a table is read without them: its system then comes from
+    // its own WKT, and its area and length fields are found by their names.
+    let ItemsRead { items, unread: items_unread, refused: items_refused } = load_items(&listed, open);
+    let lookup = Lookup::new(&items);
+    // A table named in `layer` is looked for in the whole catalog: the limit is on what is read.
+    let mut tables = own_tables(listed);
+    // A network dataset's internal tables are read only when named.
+    match layer {
+        Some(l) => tables.retain(|t| named(t, l)),
+        None => match take_internal(&mut tables, &lookup).len() {
+            0 => {}
+            1 => out.notes.push(crate::loss::Note::plain(format!(
+                "{name}: 1 internal table of its network datasets isn't added; open it by its name with \"layer\""
+            ))),
+            n => out.notes.push(crate::loss::Note::plain(format!(
+                "{name}: {n} internal tables of its network datasets aren't added; open one by its name with \"layer\""
+            ))),
+        },
+    }
+    out.notes.extend(cut_to_limit(name, &mut tables, "read").map(|(_, note)| note));
     // The notes each table read may share with others (of its coordinate system).
     let mut shared: Vec<Vec<crate::loss::Note>> = Vec::new();
-    for OwnTable { row, name: table_name, compressed, raster, name_unreadable } in own_tables(listed) {
+    for OwnTable { row, name: table_name, compressed, raster, name_unreadable } in tables {
         if raster {
-            let wanted = layer.is_none_or(|l| {
-                l.eq_ignore_ascii_case(&table_name) || raster_companion_suffix(l).is_some_and(|s| s.eq_ignore_ascii_case(&table_name))
-            });
-            if wanted && !out.rasters.iter().any(|r| r.eq_ignore_ascii_case(&table_name)) {
+            if !out.rasters.iter().any(|r| r.eq_ignore_ascii_case(&table_name)) {
                 out.rasters.push(table_name);
             }
             continue;
         }
-        if layer.is_some_and(|l| !l.eq_ignore_ascii_case(&table_name)) {
-            continue;
+        // Said of a table left for GDAL too, so it goes in its dataset's group.
+        if let Some(dataset) = lookup.table(&table_name).and_then(|i| i.dataset.clone()) {
+            out.feature_datasets.push((table_name.clone(), dataset));
         }
         if compressed {
             out.unread.push((table_name, "it is compressed".into()));
             continue;
         }
-        // A table that can't be opened (too large, not readable) is said; the others are read.
+        // A table that can't be opened (too large, not a regular file, not readable) is said; the
+        // others are read.
         let file = format!("a{row:08x}");
         let files = open(&format!("{file}.gdbtable")).and_then(|t| Ok((t, open(&format!("{file}.gdbtablx"))?)));
         let (t, x) = match files {
             Ok((Some(t), Some(x))) => (t, x),
-            // Listed, but its files aren't there: said by name, as `layers` lists it.
+            // Listed, but its files aren't there: said by name, as `list` lists it.
             Ok((t, x)) => {
-                let missing: Vec<String> = [(t.is_none(), "gdbtable"), (x.is_none(), "gdbtablx")]
-                    .iter()
-                    .filter(|(gone, _)| *gone)
-                    .map(|(_, e)| format!("{file}.{e}"))
-                    .collect();
-                let why = match missing.as_slice() {
-                    [one] => format!("its file {one} is missing"),
-                    _ => format!("its files {} are missing", missing.join(" and ")),
-                };
-                out.unread.push((table_name, why));
+                out.unread.push((table_name, missing_files(&file, t.is_none(), x.is_none())));
+                continue;
+            }
+            // Not a regular file: refused, and kept from GDAL, which would wait on it too.
+            Err(e) if refuses(&e) => {
+                out.refused.push((table_name, e.to_string()));
                 continue;
             }
             Err(e) => {
@@ -329,6 +667,9 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         });
         match read_table_sharing(&table_name, &t, &x, wkid, measures.as_deref()) {
             Ok(Some((ds, mut report, sharing))) => {
+                if layer.is_some() && lookup.internal(&table_name) {
+                    report.messages.push(internal_note(name, &table_name));
+                }
                 if name_unreadable > 0 {
                     report.messages.insert(0, encoding(&table_name, "its name", name_unreadable));
                 }
@@ -339,11 +680,26 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
             Err(e) => out.unread.push((table_name, e.to_string())),
         }
     }
-    if out.layers.is_empty() && out.rasters.is_empty() {
+    // Item definitions that aren't a regular file keep every table from GDAL too: its open reads them.
+    if items_refused {
+        let why = items_unread.as_deref().unwrap_or_default();
+        out.refused.extend(out.unread.drain(..).map(|(table, unread)| (table, format!("{unread}; GDAL isn't tried: {why}"))));
+    }
+    if let Some(why) = items_unread.filter(|_| !out.layers.is_empty()) {
+        out.notes.push(crate::loss::Note::plain(format!(
+            "{name}: its item definitions (GDB_Items) couldn't be read: {why}; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
+        )));
+    }
+    // A table refused as not a regular file leaves the read to its caller, which says it rather
+    // than trying the whole folder through GDAL (whose open would wait on that file).
+    if out.layers.is_empty() && out.rasters.is_empty() && out.refused.is_empty() {
+        // What the geodatabase as a whole lost (the tables past the limit, never tried) is said in
+        // the error too.
+        let past: String = out.notes.iter().map(|n| format!("; {}", n.text)).collect();
         return Err(match (out.unread.first(), layer) {
-            (Some((table, why)), _) => DataError::Unsupported(format!("{name}: {table}: {why}")),
-            (None, Some(l)) => DataError::Format(format!("{name}: no layer '{l}'")),
-            (None, None) => DataError::Format(format!("{name}: no feature classes or tables")),
+            (Some((table, why)), _) => DataError::Unsupported(format!("{name}: {}: {why}{past}", crate::loss::shown(table))),
+            (None, Some(l)) => DataError::Format(format!("{name}: no layer '{l}'{past}")),
+            (None, None) => DataError::Format(format!("{name}: no feature classes or tables{past}")),
         });
     }
     // A note several layers share ([`read_table_sharing`]) is said once. What one table lost is
@@ -367,6 +723,49 @@ struct Item {
     /// `LengthFieldName`): none for a point class, or for a definition that names neither; `None`
     /// for an item that isn't a feature class (a domain, a relationship class, a table).
     measures: Option<Vec<String>>,
+    /// The local name of its definition's root element ([`root_name`]).
+    root: String,
+    /// The feature dataset it is in, from its `Path`.
+    dataset: Option<String>,
+    /// Whether it is a network dataset.
+    network: bool,
+}
+
+/// The item definitions read ([`load_items`]): none without a `GDB_Items`, and why when it is
+/// listed but can't be read, `refused` when that is for a file that isn't a regular file.
+#[derive(Default)]
+struct ItemsRead {
+    items: Vec<Item>,
+    unread: Option<String>,
+    refused: bool,
+}
+
+/// Reads `GDB_Items` of the geodatabase whose catalog is `listed`, its files given by `open`.
+fn load_items(listed: &[(u64, String, Option<f64>, usize)], open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>) -> ItemsRead {
+    let mut read = ItemsRead::default();
+    let Some((row, _, _, _)) = listed.iter().find(|(_, n, _, _)| n == "GDB_Items") else { return read };
+    let file = format!("a{row:08x}");
+    match open(&format!("{file}.gdbtable")).and_then(|t| Ok((t, open(&format!("{file}.gdbtablx"))?))) {
+        Ok((Some(t), Some(x))) => match items(&t, &x) {
+            Ok(items) => read.items = items,
+            Err(why) => read.unread = Some(why),
+        },
+        Ok((t, x)) => read.unread = Some(missing_files(&file, t.is_none(), x.is_none())),
+        Err(e) => {
+            read.refused = refuses(&e);
+            read.unread = Some(e.to_string());
+        }
+    }
+    read
+}
+
+/// The feature dataset an item's `Path` puts it in: the first part of `\dataset\name`.
+fn feature_dataset(path: &str) -> Option<String> {
+    let mut parts = path.split('\\').filter(|p| !p.is_empty());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(dataset), Some(_), None) => Some(dataset.to_string()),
+        _ => None,
+    }
 }
 
 /// The local name of an XML definition's root element, past its prolog and any comments before
@@ -392,16 +791,23 @@ fn root_name(def: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-/// Each item `GDB_Items` defines.
-fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
-    let (Ok(table), Ok(rows)) = (Table::parse(t), row_offsets(x)) else { return Vec::new() };
-    let (Some(name_at), Some(def_at)) = (table.field("Name"), table.field("Definition")) else { return Vec::new() };
+/// Each item `GDB_Items` defines; why there are none when its files don't parse or it lacks the
+/// fields that hold them (#4585). One with no rows defines none, without a why.
+fn items(t: &[u8], x: &[u8]) -> std::result::Result<Vec<Item>, String> {
+    let table = Table::parse(t).map_err(|e| format!("its table doesn't parse: {e}"))?;
+    let rows = row_offsets(x).map_err(|e| format!("its row index doesn't parse: {e}"))?;
+    let (Some(name_at), Some(def_at)) = (table.field("Name"), table.field("Definition")) else {
+        return Err("it lacks its Name or Definition field".into());
+    };
+    // Without these (another release's table), no item is in a feature dataset or a network.
+    let (path_at, type_at) = (table.field("Path"), table.field("Type"));
     let text = |xml: &str, tag: &str| -> Option<String> {
         let open = format!("<{tag}>");
         let start = xml.find(&open)? + open.len();
         Some(xml.get(start..)?.split('<').next()?.trim().to_string())
     };
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .filter_map(|(_, offset)| {
             let values = table.row(t, offset)?;
             let Some(Value::Text(name)) = values.get(name_at).map(|v| v.value.clone()) else { return None };
@@ -411,9 +817,20 @@ fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
             // ArcGIS writes the root `<DEFeatureClassInfo …>`, GDAL `<typens:DEFeatureClassInfo …>`.
             let measures = (root_name(def) == "DEFeatureClassInfo")
                 .then(|| ["AreaFieldName", "LengthFieldName"].iter().filter_map(|tag| text(def, tag)).filter(|n| !n.is_empty()).collect());
-            Some(Item { name, wkid: code("LatestWKID").or_else(|| code("WKID")), measures })
+            let field = |at: Option<usize>| match at.and_then(|i| values.get(i)).map(|v| &v.value) {
+                Some(Value::Text(text)) => Some(text.as_str()),
+                _ => None,
+            };
+            Some(Item {
+                name,
+                wkid: code("LatestWKID").or_else(|| code("WKID")),
+                measures,
+                root: root_name(def).to_string(),
+                dataset: field(path_at).and_then(feature_dataset),
+                network: field(type_at).is_some_and(|t| t.eq_ignore_ascii_case(NETWORK_DATASET)),
+            })
         })
-        .collect()
+        .collect::<Vec<_>>())
 }
 
 /// The coordinate system Esri data names: by its EPSG or Esri `code` (a WKID), else from its `wkt`,
@@ -449,11 +866,19 @@ pub(crate) fn esri_crs(code: Option<u32>, wkt: Option<&str>, report: &mut ReadRe
             if let Some(note) = note {
                 report.messages.push(note.prefixed("coordinate system"));
             }
+            // A vertical system the WKT gives after its own isn't kept by the code either.
+            if let Some(note) = wkt.and_then(crate::raster::wkt::vertical_note) {
+                report.messages.push(note.prefixed("coordinate system"));
+            }
             by_code
         }
-        (None, Some(wkt)) => match over_code.unwrap_or_else(|| crate::raster::wkt::read_wkt(wkt)) {
-            Ok((c, note)) => {
-                if let Some(n) = note {
+        // Read in place of the code, the WKT's vertical system is said apart, as by `read_wkt_noted`.
+        (None, Some(wkt)) => match over_code
+            .map(|read| read.map(|(c, note)| (c, note.into_iter().chain(crate::raster::wkt::vertical_note(wkt)).collect::<Vec<_>>())))
+            .unwrap_or_else(|| crate::raster::wkt::read_wkt_noted(wkt))
+        {
+            Ok((c, notes)) => {
+                for n in notes {
                     report.messages.push(n.prefixed("coordinate system"));
                 }
                 match c.transformer() {
@@ -699,9 +1124,9 @@ fn read_table_sharing(
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
         ds.held_in = c;
     }
-    let (mut curves, mut wall_hulls, mut unmerged, mut unprojected, mut beyond) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    // Features with a place in longitude/latitude.
-    let mut placed = 0usize;
+    let (mut curves, mut wall_hulls, mut unmerged) = (0usize, 0usize, 0usize);
+    // The datum grids the count of places began with.
+    let generation = crate::raster::crs::grid_generation();
     // Multipatches with points but no footprint: too few, all on one line, or not finite numbers.
     let mut no_footprint = 0usize;
     // Shapes decoded, a multipatch's too (its M values go even when it has no footprint).
@@ -762,19 +1187,14 @@ fn read_table_sharing(
                 }
             }
         }
-        // Kept as the file holds it, in its own system; counted when it has no place in
-        // longitude/latitude.
-        if let (Some(g), Some(t)) = (&geometry, &to_lonlat) {
-            match crate::io::places_lonlat_extent(g, t) {
-                Some(e) => {
-                    placed += 1;
-                    beyond += usize::from(e.beyond_lonlat());
-                }
-                None => unprojected += 1,
-            }
-        }
         ds.push_next(geometry, attrs);
     }
+    // Kept as the file holds them, in its own system; counted when they have no place in
+    // longitude/latitude, with the layer's box there, on threads once there are many.
+    let counted = match &to_lonlat {
+        Some(t) => crate::ReadPlaces::by(&ds.features, |g| crate::io::places_lonlat(g, t))?,
+        None => crate::ReadPlaces::default(),
+    };
     if bad_text > 0 {
         report.messages.push(encoding(name, "its text values", bad_text));
     }
@@ -789,10 +1209,13 @@ fn read_table_sharing(
         ));
     }
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
-        report.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c).map(|n| format!("{name}: {n}")));
+        report.messages.extend(crate::io::beyond_lonlat_note("features", counted.beyond, c).map(|n| format!("{name}: {n}")));
     }
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
-        report.messages.extend(crate::io::kept_unplaced_note("features", unprojected, placed == 0, c).map(|n| n.prefixed(name)));
+        ds.features.keep_lonlat_extent(c, generation, counted.all);
+        report
+            .messages
+            .extend(crate::io::kept_unplaced_note("features", counted.unplaced, counted.placed == 0, c).map(|n| n.prefixed(name)));
     }
     if zm {
         // The table declares them for every shape.
@@ -1083,9 +1506,11 @@ impl Table {
         let mut fields = Vec::with_capacity(count);
         let mut geometry = None;
         for _ in 0..count {
-            let field = (|| -> Option<(FieldDef, Option<GeomDef>)> {
-                let n = usize::from(c.u8()?);
-                let (name, name_unreadable) = crate::io::utf16_text(c.bytes(n * 2)?, false);
+            let Some((name, name_unreadable)) = c.u8().and_then(|n| c.bytes(usize::from(n) * 2)).map(|b| crate::io::utf16_text(b, false))
+            else {
+                return Err(DataError::Unsupported("a field this reader doesn't know (a raster field?)".into()));
+            };
+            let field = (|| -> Option<(String, usize, Kind, bool, Option<GeomDef>)> {
                 let n = usize::from(c.u8()?);
                 let (alias, alias_unreadable) = crate::io::utf16_text(c.bytes(n * 2)?, false);
                 let code = c.u8()?;
@@ -1095,10 +1520,9 @@ impl Table {
                     Kind::Text => {
                         c.skip(4)?;
                         let flag = c.u8()?;
+                        // Default bytes follow whenever length > 0, even without the editable bit (0x04).
                         let default = usize::try_from(c.varuint()?).ok()?;
-                        if flag & 4 != 0 {
-                            c.skip(default)?;
-                        }
+                        c.skip(default)?;
                         flag
                     }
                     Kind::ObjectId => {
@@ -1146,24 +1570,27 @@ impl Table {
                     _ => {
                         c.skip(1)?;
                         let flag = c.u8()?;
+                        // Default bytes follow whenever length > 0, even without the editable bit (0x04).
                         let default = usize::from(c.u8()?);
-                        if flag & 4 != 0 {
-                            c.skip(default)?;
-                        }
+                        c.skip(default)?;
                         flag
                     }
                 };
                 let nullable = kind != Kind::ObjectId && flag & 1 != 0;
-                let def = FieldDef { name, alias, kind, null_bit: nullable.then_some(0), name_unreadable, alias_unreadable };
-                Some((def, geom))
+                Some((alias, alias_unreadable, kind, nullable, geom))
             })();
-            let Some((f, g)) = field else {
-                return Err(DataError::Unsupported("a field this reader doesn't know (a raster field?)".into()));
+            let Some((alias, alias_unreadable, kind, nullable, g)) = field else {
+                let why = if name.is_empty() {
+                    "a field this reader doesn't know (a raster field?)".into()
+                } else {
+                    format!("a field this reader doesn't know ('{}'; a raster field?)", crate::loss::shown(&name))
+                };
+                return Err(DataError::Unsupported(why));
             };
             if g.is_some() && geometry.is_none() {
                 geometry = g;
             }
-            fields.push(f);
+            fields.push(FieldDef { name, alias, kind, null_bit: nullable.then_some(0), name_unreadable, alias_unreadable });
         }
         // The null flags have a bit for each field that can be null, in order.
         let mut nullable = 0usize;

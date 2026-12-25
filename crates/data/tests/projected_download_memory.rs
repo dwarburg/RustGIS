@@ -7,7 +7,8 @@ use rustgis_data::capped::Limit;
 use rustgis_data::raster::Crs;
 use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
 
-/// The features of the layer, and the bytes of text each holds.
+/// The features of the layer, and the bytes of text each holds: text of its own in each row, so
+/// the layer's parts keep it packed rather than as a dictionary of one value.
 const ROWS: usize = 120_000;
 const TEXT: usize = 400;
 /// The room each file is held to.
@@ -71,7 +72,9 @@ fn measure(case: &str) {
     let one = case.strip_prefix("value ");
     let (rows, text) = if one.is_some() { (1, ROWS * TEXT) } else { (ROWS, TEXT) };
     for i in 0..rows {
-        ds.push(Some(Geometry::Point(Coord::new(2.0 + (i % 100) as f64 * 0.01, 48.0))), vec![Value::Text("x".repeat(text))]);
+        let mut note = i.to_string();
+        note.extend(std::iter::repeat_n('x', text.saturating_sub(note.len())));
+        ds.push(Some(Geometry::Point(Coord::new(2.0 + (i % 100) as f64 * 0.01, 48.0))), vec![Value::Text(note)]);
     }
     ds.hold_in(Crs::from_epsg(32631).unwrap()).unwrap();
     let held = ds.features.held_bytes();
@@ -88,7 +91,7 @@ fn measure(case: &str) {
         }
         let crs = if case == "shp" { Crs::from_epsg(32632).unwrap() } else { Crs::LonLat };
         let limit = Limit::new(ROOM);
-        said = rustgis_data::io::write_bytes_noted_within(&ds, format, crs, "t", &limit).err().map(|e| e.to_string());
+        said = rustgis_data::io::write_bytes_noted_within(&ds, format, crs, "t", Default::default(), &limit).err().map(|e| e.to_string());
         passed = limit.passed();
     });
     if let Some(grew) = grew {

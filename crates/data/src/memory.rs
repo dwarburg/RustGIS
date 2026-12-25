@@ -147,6 +147,15 @@ pub const SCRATCH_CEILING: usize = 4 << 30;
 /// takes [`SCRATCH_FLOOR`], as the browser does: this is asked while drawing, too often to ask the
 /// system what is free, and a phone's whole figure isn't free to take.
 pub fn thread_scratch() -> usize {
+    let all = thread_scratch_all();
+    match crate::threads::scratch_share() {
+        0 => all,
+        share => all.min(share),
+    }
+}
+
+/// [`thread_scratch`] for the whole process, whatever share a pool's thread is held to.
+fn thread_scratch_all() -> usize {
     if on_phone() {
         return SCRATCH_FLOOR;
     }
@@ -292,6 +301,13 @@ struct Accounting {
     /// Room reserved by jobs the user sized ([`Holding::reserve_room`]): seen only by the next
     /// such job, so the reserving job's own planning (its decoders' share) isn't lowered by it.
     rooms: u128,
+}
+
+/// What running jobs have reserved and not yet made (their planned output and [`Holding::reserve_room`]),
+/// which the system's free-memory reading may not show yet.
+pub fn reserved() -> u64 {
+    let total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    u64::try_from(total.reserved.saturating_add(total.rooms)).unwrap_or(u64::MAX)
 }
 
 /// The memory the process holds now: what every live [`Holding`] says.

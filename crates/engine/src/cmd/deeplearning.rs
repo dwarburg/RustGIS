@@ -255,7 +255,7 @@ fn training_polygons(ds: &rustgis_data::Dataset, fi: usize) -> Result<(Vec<Strin
     for ft in ds.features.rows() {
         let Some(Geometry::Polygon(polys)) = ft.geometry() else { continue };
         let v = ft.value(fi);
-        if matches!(v, rustgis_data::Value::Null) || v.to_string().trim().is_empty() {
+        if matches!(v, rustgis_data::ValueRef::Null) || v.to_string().trim().is_empty() {
             continue;
         }
         let key = v.to_string();
@@ -277,7 +277,7 @@ fn training_polygons(ds: &rustgis_data::Dataset, fi: usize) -> Result<(Vec<Strin
 /// is fitted), and the model's name.
 fn training(s: &Session, p: &Value) -> Result<Training, String> {
     let r = super::imagery::input(s, p)?;
-    r.held().require_coordinates()?;
+    r.held().require_coordinates_coded()?;
     let bands = bands_param(p, r.held())?;
     let tl = super::imagery::training_name(p)?;
     let l = s
@@ -341,7 +341,7 @@ enum Model {
 /// trained is kept in the project once the classes are added.
 pub(crate) fn classify_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = super::imagery::input(s, p)?;
-    r.held().require_coordinates()?;
+    r.held().require_coordinates_coded()?;
     let model = if p.get("training").is_some() {
         Model::Train(Box::new(training(s, p)?))
     } else {
@@ -451,9 +451,11 @@ pub fn hosted_bytes(s: &mut Session, p: &Value) -> Result<(Vec<u8>, Value), Stri
 /// [`hosted_bytes`] for the file `out` describes: a downloaded one stops at the tile that passes
 /// its room.
 pub(super) fn hosted_within(s: &mut Session, p: &Value, out: super::exports::Output<'_>) -> Result<(Vec<u8>, Value), String> {
-    let r = raster(s, p)?;
+    let r = raster(s, p, "reading the bounds and native zoom for tile drawing")?;
     let lname = super::imagery::raster_name(s.map(), p)?.to_string();
     let mut layer = s.map().layer_by_name(&lname).cloned().ok_or("no such layer")?;
+    super::effects::whole_for_tiles(s.map(), &layer)?;
+    rustgis_render::raster_export::whole_tone(layer.tone.as_ref())?;
     // Tiled even when hidden on the map.
     layer.visible = true;
     // The raster's extent in longitude/latitude, from its corners and edges.

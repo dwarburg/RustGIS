@@ -424,24 +424,25 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
     let shape = Shape { kind: shape_kind, transform: &transform, has_z, has_m };
     let mut ds = Dataset::new(name, GeometryType::None, fields);
     let width = ds.fields.len();
-    let (mut any_geometry, mut with_zm, mut unprojected, mut beyond) = (false, 0usize, 0usize, 0usize);
+    let (mut any_geometry, mut with_zm) = (false, 0usize);
+    // The datum grids the count of places began with.
+    let generation = crate::raster::crs::grid_generation();
     for (n, bytes) in features.into_iter().enumerate() {
+        crate::progress::check()?;
         let (values, geometry) = feature(bytes, &columns, width, &shape, &mut tally).map_err(|e| match e {
             DataError::Format(m) => invalid(format!("feature {}: {}", n + 1, m.strip_prefix(PREFIX).unwrap_or(&m))),
             e => e,
         })?;
         any_geometry |= geometry.is_some();
         with_zm += usize::from(geometry.is_some() && (has_z || has_m));
-        // Kept as the answer holds it, in its own system; counted when it has no place in
-        // longitude/latitude.
-        if let (Some(g), Some(t)) = (&geometry, &to_lonlat) {
-            match crate::io::places_lonlat_extent(g, t) {
-                Some(e) => beyond += usize::from(e.beyond_lonlat()),
-                None => unprojected += 1,
-            }
-        }
         ds.push_next(geometry, values);
     }
+    // Kept as the answer holds them, in its own system; counted when they have no place in
+    // longitude/latitude, with the layer's box there, on threads once there are many.
+    let counted = match &to_lonlat {
+        Some(t) => crate::ReadPlaces::by(&ds.features, |g| crate::io::places_lonlat(g, t))?,
+        None => crate::ReadPlaces::default(),
+    };
     if geometry_type.is_some() || any_geometry {
         ds.geometry_type = layer_type;
     }
@@ -449,6 +450,7 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
     // Held as the answer gives its coordinates, in its own system, when RustGIS converts it.
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
         ds.held_in = c;
+        ds.features.keep_lonlat_extent(c, generation, counted.all);
     }
     // An answer without a geometry places nothing in the system it couldn't read: said, not as
     // assumed.
@@ -474,8 +476,8 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
         unreadable: tally.unreadable,
         not_utf8: tally.not_utf8,
         flat_rings: tally.flat_rings,
-        unprojected,
-        beyond,
+        unprojected: counted.unplaced,
+        beyond: counted.beyond,
         with_zm,
     };
     ds.zm_dropped = with_zm > 0;

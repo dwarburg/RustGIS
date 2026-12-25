@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use rustgis_engine::{
     cmd::raster::MAX_BROWSER_UPLOAD_BYTES,
-    data::{formats, io::file_size_error},
+    data::{formats, io::file_too_large},
 };
 use rustgis_ui_egui::{GEOLIBRE_EXTS, ITEM_EXTS, PROJECT_EXTS};
 
@@ -21,7 +21,7 @@ fn upload_size_error(mark: &str, name: &str, size: f64) -> Option<String> {
         SHAPEFILE_PICK => true,
         _ => mark.starts_with(DXF_PICK) || mark.starts_with(DELIMITED_REQUEST_PICK),
     };
-    (data && !slices_geotiff(name, size)).then(|| file_size_error(name, MAX_BROWSER_UPLOAD_BYTES as u64))
+    (data && !slices_geotiff(name, size)).then(|| file_too_large(name, size as u64, MAX_BROWSER_UPLOAD_BYTES as u64))
 }
 
 /// Flags uploads to refuse before any bytes are read. If one loose Shapefile part exceeds
@@ -104,6 +104,16 @@ pub(crate) fn data_extensions() -> Vec<&'static str> {
 pub(crate) const SHAPEFILE_EXTS: &[&str] = &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"];
 pub(crate) const SHORTCUT_EXTS: &[&str] = &["json", "rgisshortcuts"];
 pub(crate) const SCRIPT_EXTS: &[&str] = &["txt"];
+/// Whether the request a file's `mark` belongs to is answered with an empty answer when it ends with no file (cancelled,
+/// too large or unreadable): the requests that carry an id (an Import DXF dialog, a marker's «Image…», Add Delimited Text,
+/// a Georeference Load Points…) wait for it to stop waiting, and keep what they hold for it until then.
+pub(crate) fn answers_empty(mark: &str) -> bool {
+    [rustgis_ui_egui::DXF_PICK, rustgis_ui_egui::MARKER_PICK, rustgis_ui_egui::DELIMITED_REQUEST_PICK, rustgis_ui_egui::GCP_PICK]
+        .iter()
+        .any(|kind| mark.starts_with(kind))
+}
+
+pub(crate) const GCP_POINTS_EXTS: &[&str] = rustgis_ui_egui::GCP_FILE_EXTENSIONS;
 pub(crate) const QGIS_PROJECT_EXTS: &[&str] = &["qgs", "qgz"];
 pub(crate) const RAMP_EXTS: &[&str] = &["rgisramp", "xml", "qml", "txt", "clr", "cpt"];
 pub(crate) const LAYOUT_EXTS: &[&str] = &["rgislayout"];
@@ -120,6 +130,7 @@ pub(crate) fn fixed_extensions(word: &str) -> Option<&'static [&'static str]> {
         "shapefile" => Some(SHAPEFILE_EXTS),
         "shortcuts" => Some(SHORTCUT_EXTS),
         "script" => Some(SCRIPT_EXTS),
+        "georefPoints" => Some(GCP_POINTS_EXTS),
         "qgisProject" => Some(QGIS_PROJECT_EXTS),
         "ramp" => Some(RAMP_EXTS),
         "layout" => Some(LAYOUT_EXTS),
@@ -148,12 +159,25 @@ pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]
 mod tests {
     use super::*;
 
+    /// The requests that carry an id are answered empty when they end with no file, so what they keep for it is let go
+    /// (a Load Points… request that isn't answered stays in the pane until later ones push it out); the others aren't.
+    #[test]
+    fn the_requests_with_an_id_are_answered_empty() {
+        for kind in
+            [rustgis_ui_egui::DXF_PICK, rustgis_ui_egui::MARKER_PICK, rustgis_ui_egui::DELIMITED_REQUEST_PICK, rustgis_ui_egui::GCP_PICK]
+        {
+            assert!(answers_empty(&format!("{kind}7:")), "{kind:?}");
+        }
+        for kind in [rustgis_ui_egui::SCRIPT_PICK, rustgis_ui_egui::SHORTCUT_PICK, rustgis_ui_egui::SHAPEFILE_PICK, ""] {
+            assert!(!answers_empty(kind), "{kind:?}");
+        }
+    }
+
     #[test]
     fn data_upload_limit_allows_the_boundary_and_refuses_the_next_byte() {
         let limit = MAX_BROWSER_UPLOAD_BYTES as f64;
         assert_eq!(upload_size_error("", "buildings.gpkg", limit), None);
-        let expected =
-            "buildings.gpkg is too large to open (limit 256 MiB). Split the data into smaller files and import each one separately.";
+        let expected = "buildings.gpkg is too large to open (257 MiB; limit 256 MiB). Split the data into smaller files and import each one separately.";
         assert_eq!(upload_size_error("", "buildings.gpkg", limit + 1.0).as_deref(), Some(expected));
         assert_eq!(upload_size_error("", "overview.TIFF", limit + 1.0), None);
         assert_eq!(upload_size_error("", "project.rgis", limit + 1.0), None);
@@ -171,7 +195,7 @@ mod tests {
         for mark in ["", rustgis_ui_egui::SHAPEFILE_PICK] {
             let (refused, errors) = refused_uploads(mark, &mixed, &HashSet::new());
             assert_eq!(refused, [true, true, true, false, false]);
-            assert_eq!(errors, [file_size_error("roads.shp", MAX_BROWSER_UPLOAD_BYTES as u64)]);
+            assert_eq!(errors, [file_too_large("roads.shp", MAX_BROWSER_UPLOAD_BYTES as u64 + 1, MAX_BROWSER_UPLOAD_BYTES as u64)]);
         }
     }
 

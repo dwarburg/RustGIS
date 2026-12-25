@@ -142,12 +142,16 @@ fn the_size_a_legend_is_asked_for_follows_its_names() {
             labels: &NO_LABELS,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &rustgis_map::layout::HiddenClasses::NONE,
+            headings: &[],
+            class_details: None,
+            patches: &rustgis_map::layout::LegendPatches::NONE,
             show_counts: false,
             sizes: Default::default(),
             patch: (16.0, 9.0),
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
+            ground: None,
         };
         legend_sizes_asked_mm(&mut map.clone(), 1e6, &asked).map(|sizes| sizes[0].0)
     };

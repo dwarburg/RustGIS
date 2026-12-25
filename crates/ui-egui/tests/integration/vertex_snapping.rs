@@ -20,13 +20,14 @@ fn harness(bearing: f64) -> Harness<'static, RustGisApp> {
     let mut session = Session::new(Project::new("Vertex snapping"));
     let geometry = Geometry::Line(vec![vec![c(0., 0.), c(0., 160.)], vec![c(180., 0.), c(180., 160.)]]);
     let mut data = Dataset::new("Editable paths", geometry.kind(), vec![]);
-    data.features = vec![Feature { id: 1, geometry: Some(geometry), attrs: vec![] }].into();
+    data.features = vec![Feature::new(1, Some(geometry), vec![])].into();
     let id = session.map_mut().add_dataset(data);
     session.map_mut().layer_mut(id).unwrap().selection.push(0);
     session.map_mut().camera.center = Coord::new(90., 80.);
     session.map_mut().camera.res = 1.;
     session.map_mut().camera.set_bearing(bearing);
-    session.map_mut().editing.snapping = Snapping { enabled: true, tolerance_px: 8., vertex: true, edge: false, end: false };
+    session.map_mut().editing.snapping =
+        Snapping { enabled: true, tolerance_px: 8., vertex: true, edge: false, end: false, ..Snapping::default() }.without_derived();
     let mut app = RustGisApp::new(session);
     app.run("tool.set", json!({"tool":"editVertices"})).unwrap();
     app.ui.tab = "Edit".into();

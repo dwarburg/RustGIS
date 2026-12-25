@@ -100,7 +100,7 @@ pub fn current() -> Vec<Fingerprint> {
 }
 
 /// Whether provenance is wanted on this thread; ordinary rendering and reads pay no hash cost.
-pub(crate) fn active() -> bool {
+pub fn active() -> bool {
     INPUTS.with(|v| v.borrow().is_some())
 }
 
@@ -303,14 +303,18 @@ pub fn buffer(path: &Path, file: &File, bytes: &[u8]) {
     }
 }
 
+/// The largest input read whole whose bytes are hashed into its record; a larger one, or one
+/// streamed, is recorded by its size and time.
+pub const DIGEST_MAX: usize = 8 << 20;
+
 /// Captures metadata without failing a successful read when the filesystem cannot supply it.
 fn observe(path: &Path, metadata: Option<&Metadata>, bytes: Option<&[u8]>) {
     #[cfg(not(target_arch = "wasm32"))]
-    let sha256 = bytes.filter(|b| b.len() <= 8 << 20).map(|b| sha2::Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect());
+    let sha256 = bytes.filter(|b| b.len() <= DIGEST_MAX).map(|b| sha2::Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect());
     #[cfg(target_arch = "wasm32")]
     let sha256: Option<String> = None;
     let hash_unavailable = sha256.is_none().then(|| {
-        if bytes.is_some_and(|b| b.len() > 8 << 20) {
+        if bytes.is_some_and(|b| b.len() > DIGEST_MAX) {
             "buffer larger than 8 MiB; metadata only"
         } else if bytes.is_some() {
             "content hash unavailable on this platform; metadata only"
@@ -849,5 +853,44 @@ mod tests {
         assert!(scope.inputs().is_empty());
         record(seen.clone());
         assert_eq!(scope.inputs(), seen);
+    }
+}
+
+/// Metadata of the opened file, cheap to compare without reading the whole source again.
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    // On Unix, also catch replacements and edits that preserve the modification time.
+    #[cfg(unix)]
+    identity_and_change: (u64, u64, i64, i64),
+}
+
+impl FileVersion {
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity_and_change: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    /// The file's length.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Checks the same handle used for the scan or visit, including changes during the read.
+    /// Refuses, after `what` (the format or the file), a file that changed.
+    pub(crate) fn check(&self, file: &std::fs::File, what: &str) -> crate::Result<()> {
+        if *self != Self::of(&file.metadata()?) {
+            return Err(crate::DataError::Format(format!(
+                "{what}: the file changed on disk since it was opened. Reopen the layer and try again"
+            )));
+        }
+        Ok(())
     }
 }

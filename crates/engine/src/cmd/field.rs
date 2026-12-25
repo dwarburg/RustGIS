@@ -466,7 +466,7 @@ fn build_package(
         for (l, fi) in map.layers.iter().filter(|l| copied.contains(&l.id)).flat_map(|l| photos_fields(l).map(move |fi| (l, fi))) {
             for value in l.dataset.features.column(fi) {
                 progress::check().map_err(|e| e.to_string())?;
-                if let rustgis_data::Value::Text(t) = value {
+                if let rustgis_data::ValueRef::Text(t) = value {
                     named += t.split(';').filter(|p| !p.trim().is_empty()).count();
                 }
             }
@@ -577,6 +577,7 @@ fn build_package(
         // also includes loaded layers and basemaps, so retry once without the streamed copies.
         losses.pop();
         let map = project.maps.first_mut().ok_or("the field package holds no map")?;
+        let masked = masked_by(map, &copied);
         map.release_tiles(&copied);
         map.layers.retain(|l| {
             if copied.contains(&l.id) {
@@ -590,6 +591,7 @@ fn build_package(
                 true
             }
         });
+        losses.extend(masked);
         manifest = manifest_bytes(&archive_errors, &losses)?;
         (text, report) = crate::durable::output(&mut project, None, |p| {
             crate::project::json_within(p, project_room(companions + manifest.len() as u64))
@@ -635,14 +637,14 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     let (opened, state) = (s.opened, s.state());
     Ok(Box::new(move || {
         let mut copy = Session::new(project);
-        copy.notices.clear();
+        copy.forget_said();
         copy.undo_memory.memory = None;
         copy.view_size = view;
         copy.opened_package = opened_package;
         let before = (copy.project.origin_id.clone(), area_ids(&copy.project));
         let staged = package_output(&mut copy, &p).and_then(|(area, bytes, notes)| {
             let answer = packaged(&path, &area, bytes.len());
-            let file = rustgis_data::io::stage_atomic(Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+            let file = rustgis_data::io::stage_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
             // A concurrent sync can advance a home area's generation. A return from the
             // field owns its snapshot without any home update.
             let outbound = copy.project.offline_areas.iter().any(|saved| saved.name.eq_ignore_ascii_case(&area));
@@ -651,7 +653,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
         // A return spends its package: the rows it gave are let go once the return is written.
         let spent = spent_package(&copy);
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let (errors, other): (Vec<_>, Vec<_>) = copy.notices.into_iter().partition(|n| n.error);
+        let (errors, other): (Vec<_>, Vec<_>) = copy.take_said(path.clone().into()).into_iter().partition(|n| n.error);
         let diagnostics = errors.into_iter().map(|n| (n.severity, n.text)).collect();
         let next = copy.project;
         let change = (before != (next.origin_id.clone(), area_ids(&next))).then_some((next.origin_id, next.offline_areas));
@@ -667,7 +669,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             {
                 let _probe = rustgis_analysis::control::install_progress(control);
                 not_the_project(s, file.destination())?;
-                file.commit().map_err(|e| format!("{path}: {e}"))?;
+                file.commit().map_err(|e| super::exports::io_error(&e, &path))?;
             }
             if let Some((origin, areas)) = change {
                 field_edit(s, "Prepare home project for field package", |s| {
@@ -699,7 +701,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             written_path: None,
             download: None,
             diagnostics,
-            refused_notes: Vec::new(),
+            refused_notes: Default::default(),
             owner: None,
             crs_used: Vec::new(),
             crs_converted: Vec::new(),
@@ -786,11 +788,30 @@ fn copy_streams(
         }
     }
     if !omitted.is_empty() {
+        let masked = masked_by(map, &omitted);
         map.release_tiles(&omitted);
         let omitted: std::collections::HashSet<_> = omitted.into_iter().collect();
         map.layers.retain(|l| !omitted.contains(&l.id));
+        losses.extend(masked);
     }
     Ok(copied)
+}
+
+/// Takes off the masks of the tones (#5200) masked by a layer of `left_out`, and gives what is said
+/// of them and of the layers and tile layers one masked: without it they are drawn or toned whole.
+fn masked_by(map: &mut rustgis_map::Map, left_out: &[u32]) -> Option<rustgis_data::loss::Note> {
+    let gone = |map: &rustgis_map::Map, name: &str| map.masks_named(std::iter::once(name)).iter().any(|id| left_out.contains(id));
+    let layers = map.layers.iter().filter(|l| !left_out.contains(&l.id) && l.mask_names().any(|n| gone(map, n))).map(|l| l.name.as_str());
+    let tiles = map.tiles.iter().filter(|t| t.mask_names().any(|n| gone(map, n))).map(|t| t.name.as_str());
+    let names: Vec<&str> = layers.chain(tiles).collect();
+    let text = format!("{}: drawn or toned whole in the field package, as the layer that masks it was left out", names.join(", "));
+    let note = (!names.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedMask, text));
+    let tones = map.layers.iter().map(|l| &l.tone).chain(map.tiles.iter().map(|t| &t.tone)).flatten();
+    let lost: Vec<String> = tones.filter_map(|t| t.mask.as_ref()).filter(|m| gone(map, &m.layer)).map(|m| m.layer.clone()).collect();
+    for tone in map.layers.iter_mut().map(|l| &mut l.tone).chain(map.tiles.iter_mut().map(|t| &mut t.tone)).flatten() {
+        tone.mask.take_if(|m| lost.contains(&m.layer));
+    }
+    note
 }
 
 /// Counts every in-area row even when the layer is too large, dropping the retained rows as
@@ -956,7 +977,7 @@ fn rewrite_photos_until(
         for fi in fields {
             for row in 0..features.len() {
                 go_on()?;
-                let rustgis_data::Value::Text(held) = features.value(row, fi) else { continue };
+                let rustgis_data::ValueRef::Text(held) = features.value(row, fi) else { continue };
                 if let Some(out) = rewrite_paths(held, &mut rewrite) {
                     let _ = features.set_value(row, fi, rustgis_data::Value::Text(out));
                 }
@@ -1069,7 +1090,7 @@ fn collect_photos(map: &rustgis_map::Map, budget: &mut u64, most_entries: usize)
         for value in l.dataset.features.column(fi) {
             // Reading a field's paths can look at the disk (a path with a `;` in it).
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let rustgis_data::Value::Text(held) = value else { continue };
+            let rustgis_data::ValueRef::Text(held) = value else { continue };
             for r in photo_paths(held) {
                 let Some(path) = held.get(r) else { continue };
                 if let Some(name) = path.strip_prefix(&format!("{PHOTOS}/")) {
@@ -1169,7 +1190,7 @@ fn take_photos(map: &mut rustgis_map::Map, budget: &mut u64, package: &str, most
     let mut taken = std::collections::HashSet::new();
     for (l, fi) in map.layers.iter().filter(|l| !l.is_raster()).flat_map(|l| photos_fields(l).map(move |fi| (l, fi))) {
         for value in l.dataset.features.column(fi) {
-            let rustgis_data::Value::Text(held) = value else { continue };
+            let rustgis_data::ValueRef::Text(held) = value else { continue };
             for name in held.split(';').filter_map(|p| p.trim().strip_prefix(&format!("{PHOTOS}/"))) {
                 taken.insert(name.to_ascii_lowercase());
             }
@@ -1431,6 +1452,20 @@ fn plain_file(file: &str) -> bool {
     !file.is_empty() && file == plain_name(file)
 }
 
+/// Whether a package's project says which project and area it came from, even as null.
+#[derive(serde::Deserialize)]
+struct Identity {
+    #[serde(default, deserialize_with = "present")]
+    field_origin: bool,
+    #[serde(default, deserialize_with = "present")]
+    origin_id: bool,
+}
+
+/// True for a key that is there, its value passed over without being held.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(d).map(|_| true)
+}
+
 /// Brings a field package's edits back (`offline.bringBack`): the package (`path`, or `data` in
 /// base64) holds an offline area's map, which must be an area of this project. Its photos go in a
 /// folder beside this project (`<area> photos`), or the app's own `field photos/<area>` for a
@@ -1503,12 +1538,12 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
     let (project, named) = Project::from_import_json_within(&text, None, s.file_reach(p), false)?;
     named.say(s, "the field package");
     let ai = if let Some(area) = legacy_area {
-        let raw: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let identity: Identity = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         // Only entirely absent identities qualify. Null/empty/malformed metadata is not a
         // reason to discard a present association; typed parsing already rejects bad IDs.
-        if raw.get("requires").and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("field-origin")))
-            || raw.get("field_origin").is_some()
-            || raw.get("origin_id").is_some()
+        if crate::project::requires(&text, "project", "field-origin")?
+            || identity.field_origin
+            || identity.origin_id
             || project.field_origin.is_some()
             || !project.origin_id.is_empty()
         {
@@ -1623,7 +1658,7 @@ pub(crate) fn bring_back(s: &mut Session, p: &Value) -> Result<Value, String> {
         let prefix = format!("{PHOTOS}/");
         for (layer, field) in edited.layers.iter().filter(|l| !l.is_raster()).flat_map(|l| photos_fields(l).map(move |fi| (l, fi))) {
             for value in layer.dataset.features.column(field) {
-                let rustgis_data::Value::Text(text) = value else { continue };
+                let rustgis_data::ValueRef::Text(text) = value else { continue };
                 for span in photo_paths(text) {
                     if let Some(name) = text.get(span).and_then(|path| path.strip_prefix(&prefix)) {
                         unused.remove(name);
@@ -2062,14 +2097,22 @@ pub(crate) fn project_in(text: &str, dir: &Path) -> Result<Project, String> {
     project_in_within(text, dir, crate::render::rustgis_tiles::address::Reach::Local, false).map(|(p, _)| p)
 }
 
+/// Removes the offline areas with the given ids that a field package just made, when it wasn't
+/// saved after all (the save was cancelled or failed). Says so; areas made by another action
+/// meanwhile (even with the same name) stay.
+pub fn forget_areas(s: &mut Session, made: &[String]) {
+    for id in made {
+        let Some(pos) = s.project.offline_areas.iter().position(|area| area.id == *id) else { continue };
+        let name = s.project.offline_areas.remove(pos).name;
+        s.notify(format!("The field package wasn't saved, so its offline area '{name}' was removed too"), false);
+    }
+}
+
 /// Removes the offline areas past the first `had` of this project: those a field package just made,
 /// when it wasn't saved after all (the save was cancelled or failed). Says so.
 pub fn forget_new_areas(s: &mut Session, had: usize) {
-    let made: Vec<String> = s.project.offline_areas.iter().skip(had).map(|a| a.name.clone()).collect();
-    for name in made {
-        s.project.offline_areas.retain(|a| a.name != name);
-        s.notify(format!("The field package wasn't saved, so its offline area '{name}' was removed too"), false);
-    }
+    let made: Vec<String> = s.project.offline_areas.iter().skip(had).map(|a| a.id.clone()).collect();
+    forget_areas(s, &made);
 }
 
 /// Refuses `path` when it is the open project's own file (or the field package it was opened
@@ -2341,6 +2384,7 @@ mod tests {
 
     /// The phone receives the style document; its web sources still need a connection.
     #[test]
+    #[cfg_attr(not(unix), expect(clippy::single_element_loop, reason = "the second name is made on Unix only"))]
     fn field_package_carries_a_local_style_file() {
         for (file_name, packed_name) in [
             ("style.json", "style.json"),
@@ -2396,6 +2440,31 @@ mod tests {
         let notice = s.notices_since(mark).iter().find(|n| n.text.starts_with("3 tile source file(s) couldn't")).unwrap();
         assert!(notice.text.contains("Style") && notice.text.contains("PMTiles") && notice.text.contains("MBTiles"));
         assert!(notice.text.contains("folder, which isn't known"));
+    }
+
+    /// What a streamed layer left out masked, itself or its tone (#5200), is said to be drawn whole.
+    #[test]
+    fn field_package_says_the_masks_lost_with_a_streamed_layer() {
+        let temp = Temp::new("mask");
+        let path = temp.path().join("area.gpkg");
+        let mut s = sample();
+        s.run("share.exportLayer", &json!({"layer": "Countries", "path": path})).unwrap();
+        s.run("layer.addData", &json!({"name": "Area", "path": path, "stream": true})).unwrap();
+        s.map_mut().tiles.clear();
+        let mut toned = TileLayer::new("Toned", TileKind::Raster, "https://tiles.example/{z}/{x}/{y}.png");
+        let mask = rustgis_map::effects::ToneMask { layer: "area".into(), inside: false, feather: 0.0 };
+        toned.tone = Some(rustgis_map::effects::Tone { saturation: -100.0, mask: Some(mask), ..Default::default() });
+        let plain = TileLayer::new("Plain", TileKind::Raster, "https://tiles.example/{z}/{x}/{y}.png");
+        s.map_mut().tiles.extend([toned, plain]);
+        s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().mask = Some("Area".into());
+        let mut losses = rustgis_data::loss::Notes::new();
+        let mut map = s.map().clone();
+        copy_streams(&mut map, rustgis_data::Extent::new(-20.0, -40.0, 60.0, 40.0), 0, &mut losses).unwrap();
+        let said: Vec<&str> =
+            losses.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedMask)).map(|n| n.text.as_str()).collect();
+        assert_eq!(said, ["Cities, Toned: drawn or toned whole in the field package, as the layer that masks it was left out"]);
+        // The tone stays, without a mask that a layer added later could take up.
+        assert_eq!(map.tiles[0].tone, Some(rustgis_map::effects::Tone { saturation: -100.0, ..Default::default() }));
     }
 
     #[test]
@@ -2586,6 +2655,22 @@ mod tests {
         let mark = s.notice_mark();
         package(&mut s, &json!({"name": "Alone"})).unwrap();
         assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("stayed in this project")));
+    }
+
+    #[test]
+    fn forgetting_the_areas_a_package_made_keeps_another_area_with_the_same_name() {
+        let mut s = sample();
+        package(&mut s, &json!({"name": "Cancelled"})).unwrap();
+        let made: Vec<String> = s.project.offline_areas.iter().filter(|a| a.name == "Cancelled").map(|a| a.id.clone()).collect();
+        // Remove the area, then make a later package with the same name.
+        s.run("offline.remove", &json!({"name": "Cancelled"})).unwrap();
+        package(&mut s, &json!({"name": "Cancelled"})).unwrap();
+        let later = s.project.offline_areas.iter().find(|a| a.name == "Cancelled").map(|a| a.id.clone()).unwrap();
+        assert!(!made.contains(&later));
+        let mark = s.notice_mark();
+        forget_areas(&mut s, &made);
+        assert!(s.project.offline_areas.iter().any(|a| a.id == later), "the later package's area stays");
+        assert!(s.notices_since(mark).is_empty(), "the old area was already gone");
     }
 
     #[test]
@@ -3531,12 +3616,14 @@ mod tests {
         let mark = home.notice_mark();
         home.run("offline.bringBack", &json!({"path": path, "legacyArea":"Site"})).unwrap();
         assert!(home.notices_since(mark).iter().any(|notice| notice.text.contains("unverified origin")));
-        let mut incomplete = serde_json::to_value(&legacy).unwrap();
-        incomplete["requires"] = json!(["field-origin"]);
-        let incomplete = rustgis_data::zip::write(&[("Site.rgis".into(), serde_json::to_vec(&incomplete).unwrap())]).unwrap();
-        std::fs::write(&path, incomplete).unwrap();
-        let err = home.run("offline.bringBack", &json!({"path":path,"legacyArea":"Site"})).unwrap_err();
-        assert!(err.contains("cannot override"), "{err}");
+        for (key, value) in [("requires", json!(["field-origin"])), ("field_origin", Value::Null), ("origin_id", json!(""))] {
+            let mut incomplete = serde_json::to_value(&legacy).unwrap();
+            incomplete[key] = value;
+            let incomplete = rustgis_data::zip::write(&[("Site.rgis".into(), serde_json::to_vec(&incomplete).unwrap())]).unwrap();
+            std::fs::write(&path, incomplete).unwrap();
+            let err = home.run("offline.bringBack", &json!({"path":path,"legacyArea":"Site"})).unwrap_err();
+            assert!(err.contains("cannot override"), "{key}: {err}");
+        }
         std::fs::write(&path, &back).unwrap();
         let before = serde_json::to_value(&home.project).unwrap();
         let err = home.run("offline.bringBack", &json!({"path":path,"legacyArea":"Site"})).unwrap_err();

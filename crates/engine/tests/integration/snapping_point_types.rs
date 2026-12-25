@@ -16,7 +16,7 @@ fn c(x: f64, y: f64) -> Coord {
 /// Adds one ordinary feature without importing any external data or application-specific state.
 fn add(s: &mut Session, geometry: Geometry) -> u32 {
     let mut data = Dataset::new("Targets", geometry.kind(), vec![]);
-    data.features = vec![Feature { id: 1, geometry: Some(geometry), attrs: vec![] }].into();
+    data.features = vec![Feature::new(1, Some(geometry), vec![])].into();
     s.map_mut().add_dataset(data)
 }
 
@@ -25,7 +25,8 @@ fn fixture(geometry: Geometry) -> (Session, u32) {
     let mut s = Session::new(Project::new("Point target types"));
     let id = add(&mut s, geometry);
     s.map_mut().camera.res = 1.;
-    s.map_mut().editing.snapping = Snapping { enabled: true, tolerance_px: 2., vertex: true, edge: false, end: false };
+    s.map_mut().editing.snapping =
+        Snapping { enabled: true, tolerance_px: 2., vertex: true, edge: false, end: false, ..Snapping::default() }.without_derived();
     (s, id)
 }
 
@@ -60,8 +61,15 @@ fn both_point_types_obey_every_switch_combination() {
         let (mut s, _) = fixture(geometry);
         for enabled in [false, true] {
             for bits in 0..8 {
-                s.map_mut().editing.snapping =
-                    Snapping { enabled, tolerance_px: 2., vertex: bits & 1 != 0, edge: bits & 2 != 0, end: bits & 4 != 0 };
+                s.map_mut().editing.snapping = Snapping {
+                    enabled,
+                    tolerance_px: 2.,
+                    vertex: bits & 1 != 0,
+                    edge: bits & 2 != 0,
+                    end: bits & 4 != 0,
+                    ..Snapping::default()
+                }
+                .without_derived();
                 assert_eq!(snap_at(&mut s, c(0.5, 0.)).is_some(), enabled && bits & 1 != 0, "enabled={enabled}, bits={bits}");
             }
         }
@@ -79,11 +87,7 @@ fn both_point_types_obey_every_switch_combination() {
 #[test]
 fn mixed_targets_preserve_priority_and_ties() {
     let (mut s, id) = fixture(Geometry::MultiPoint(vec![c(-1., 0.), c(1., 0.), c(-1., 0.)]));
-    s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(Feature {
-        id: 2,
-        geometry: Some(Geometry::Point(c(1., 0.))),
-        attrs: vec![],
-    });
+    s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(Feature::new(2, Some(Geometry::Point(c(1., 0.))), vec![]));
     hit(snap_at(&mut s, c(0., 0.)), c(-1., 0.), "vertex");
     add(&mut s, Geometry::Point(c(1., 0.)));
     add(&mut s, Geometry::Line(vec![vec![c(-10., 0.), c(10., 0.)]]));
@@ -112,11 +116,7 @@ fn whole_feature_exclusion_and_read_only_queries_remain_intact() {
     for geometry in [Geometry::Point(c(0., 0.)), Geometry::MultiPoint(vec![c(0., 0.), c(1., 0.)])] {
         let (mut s, id) = fixture(geometry);
         assert!(snap_except(&mut s, c(0.5, 0.), Some((id, 0))).is_none());
-        s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(Feature {
-            id: 2,
-            geometry: Some(Geometry::Point(c(1.5, 0.))),
-            attrs: vec![],
-        });
+        s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(Feature::new(2, Some(Geometry::Point(c(1.5, 0.))), vec![]));
         hit(snap_except(&mut s, c(0.5, 0.), Some((id, 0))), c(1.5, 0.), "vertex");
         let before = serde_json::to_value(&s.project).unwrap();
         let revision = s.revision;

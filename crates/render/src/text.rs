@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
+use ab_glyph::{Font, FontRef, GlyphId, OutlineCurve, PxScale, ScaleFont, VariableFont};
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
 
 use crate::fonts::CjkRegion;
@@ -540,6 +540,41 @@ pub fn label_face(l: &PlacedLabel) -> Face {
     Face { bold: l.bold, italic: l.italic, serif: false, family: l.font }
 }
 
+/// Distinct characters in `l`'s text that have no glyph in its font face or fallbacks, matching
+/// [`draw_label_text`] without mutating global font-missing cues (#4992).
+pub(crate) fn missing_glyphs_for_label(l: &PlacedLabel) -> Vec<char> {
+    let face = label_face(l);
+    let (f, sans) = if styled(l) {
+        match face_font(face) {
+            Some((f, _)) => (f, sans_beside(f, face)),
+            None => return Vec::new(),
+        }
+    } else {
+        match font(l.bold) {
+            Some(f) => (f, None),
+            None => return Vec::new(),
+        }
+    };
+    let mut missing = Vec::new();
+    let check_line = |text: &str, missing: &mut Vec<char>| {
+        for ch in text.chars().take(500) {
+            if !invisible(ch) && glyph(ch, f, sans).is_none() && !missing.contains(&ch) {
+                missing.push(ch);
+            }
+        }
+    };
+    if !l.glyphs.is_empty() {
+        for g in &l.glyphs {
+            check_line(&g.text, &mut missing);
+        }
+    } else {
+        for line in lines(&l.text) {
+            check_line(line, &mut missing);
+        }
+    }
+    missing
+}
+
 /// How wide a line of `l` is laid out, in pixels at `ppp`: its advance, and its letter spacing
 /// between letters (not past the last), as the map view lays it out (#535), so a text is placed
 /// alike on screen and in an export. A slant's overhang isn't counted, as it isn't there either.
@@ -701,6 +736,14 @@ pub fn styled_extent(text: &str, px: f32, face: Face, spacing: f32) -> (f32, f32
     styled_bounds(text, px, face, spacing).map_or((0.0, 0.0), |r| (r.left(), r.right()))
 }
 
+/// How far the pen moves drawing `text` at `px` in `face` with `spacing` pixels between letters,
+/// as [`styled_at`] places its glyphs: where a glyph after them would start. 0 without a font.
+pub(crate) fn styled_advance(text: &str, px: f32, face: Face, spacing: f32) -> f32 {
+    let Some((f, _)) = face_font(face) else { return 0.0 };
+    let (glyphs, x, _) = shape(text, px, f, sans_beside(f, face));
+    x + spacing * glyphs.len() as f32
+}
+
 /// Ink bounds relative to the pen's start and the line's centre, measured as [`styled_at`]
 /// draws it. Whitespace has no bounds; fallback glyphs, spacing and synthetic italics count.
 pub(crate) fn styled_bounds(text: &str, px: f32, face: Face, spacing: f32) -> Option<Rect> {
@@ -723,6 +766,121 @@ pub(crate) fn styled_bounds(text: &str, px: f32, face: Face, spacing: f32) -> Op
         bottom = bottom.max(bb.max.y);
     }
     Rect::from_ltrb(lo, top, hi, bottom)
+}
+
+/// Small boxes along the outline of each glyph of a line, where [`styled_bounds`] measures them;
+/// none for one that draws nothing.
+fn outline_boxes(text: &str, px: f32, face: Face, spacing: f32) -> Vec<Vec<[f32; 4]>> {
+    let Some((f, slanted)) = face_font(face) else { return Vec::new() };
+    let sf = f.as_scaled(em(f, px));
+    let base = (sf.ascent() + sf.descent()) / 2.0;
+    let (glyphs, _, _) = shape(text, px, f, sans_beside(f, face));
+    let outline = |(i, (gf, id, x, _)): (usize, (&'static FontRef<'static>, GlyphId, f32, _))| {
+        let sf = gf.as_scaled(em(gf, px));
+        let (h, v) = (sf.h_scale_factor(), sf.v_scale_factor());
+        let lean = if leans(face, f, slanted, gf) { SLANT } else { 0.0 };
+        let at = |p: ab_glyph::Point| [x + spacing * i as f32 + p.x * h + lean * p.y * v, base - p.y * v];
+        // Each curve in three steps, which at a label's size stay within its ink.
+        let piece = |c: &OutlineCurve, t: f32| {
+            let mix = |a: [f32; 2], b: [f32; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            match *c {
+                OutlineCurve::Line(a, b) => mix(at(a), at(b)),
+                OutlineCurve::Quad(a, b, c) => mix(mix(at(a), at(b)), mix(at(b), at(c))),
+                OutlineCurve::Cubic(a, b, c, d) => {
+                    let (ab, bc, cd) = (mix(at(a), at(b)), mix(at(b), at(c)), mix(at(c), at(d)));
+                    mix(mix(ab, bc), mix(bc, cd))
+                }
+            }
+        };
+        let boxes = |c: &OutlineCurve| {
+            let p = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].map(|t| piece(c, t));
+            [(p[0], p[1]), (p[1], p[2]), (p[2], p[3])].map(|(a, b)| crate::repel::extent(&[a[0], a[1], b[0], b[1]]))
+        };
+        gf.outline(id).map_or(Vec::new(), |o| o.curves.iter().flat_map(boxes).collect())
+    };
+    glyphs.into_iter().enumerate().map(outline).filter(|b| !b.is_empty()).collect()
+}
+
+/// Where a label's letters are drawn, for a line to end at (#4825): boxes in points from the
+/// label's centre, upright, small ones along each letter's outline, and one between each two
+/// letters and between its lines, so a line doesn't pass through a gap. A background that draws is
+/// one box, short of its edge by the room a line leaves (or down to its middle), which so ends at it.
+pub(crate) fn letter_boxes(l: &PlacedLabel) -> Vec<[f32; 4]> {
+    let (cx, cy) = (l.center_x(), l.y);
+    if let Some(b) = background_box(l) {
+        let short = |k: usize| crate::label_line::LETTER_GAP.min((b[k + 2] - b[k]) / 2.0);
+        let (dx, dy) = (short(0), short(1));
+        return vec![[b[0] + dx - cx, b[1] + dy - cy, b[2] - dx - cx, b[3] - dy - cy]];
+    }
+    let px = l.size * 1.33;
+    let bold = thickening(l, px);
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    let mut above: Option<[f32; 4]> = None;
+    for (line, left, width, y) in placed_lines(l, 1.0) {
+        let by = [left - cx, y - cy];
+        let first = out.len();
+        let mut letters: Vec<[f32; 4]> = Vec::new();
+        for mut ink in outline_boxes(line, px, label_face(l), l.spacing * 1.33) {
+            // (A synthetic bold's second strike, to the right.)
+            ink.iter_mut().for_each(|b| b[2] += bold);
+            letters.extend(crate::boxes_extent(&ink).map(|b| crate::repel::moved(&b, by)));
+            out.extend(ink.iter().map(|b| crate::repel::moved(b, by)));
+        }
+        if letters.is_empty() && width > 0.0 {
+            // A space on a curve, or letters no font has: about the small letters' height.
+            out.push(crate::repel::moved(&[0.0, -px * 0.2, width, px * 0.35], by));
+        }
+        out.extend(letters.windows(2).filter_map(|w| {
+            let [a, b] = w else { return None };
+            let (top, bottom) = (a[1].max(b[1]), a[3].min(b[3]));
+            (a[2] < b[0]).then(|| [a[2], top.min(bottom), b[0], top.max(bottom)])
+        }));
+        let Some(all) = out.get(first..).and_then(crate::boxes_extent) else { continue };
+        if let Some(up) = above.filter(|up| up[3] < all[1]) {
+            out.push([up[0].min(all[0]), up[3], up[2].max(all[2]), all[1]]);
+        }
+        above = Some(all);
+    }
+    out
+}
+
+/// The extent of [`outline_boxes`]; none for a line that draws nothing. Kept while the lines kept
+/// are few, as [`letters_of`] keeps its count: a label's is asked for several times as it is placed.
+fn ink_extent(line: &str, px: f32, face: Face, spacing: f32) -> Option<[f32; 4]> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Kept = HashMap<(String, Face, [u32; 3]), Option<[f32; 4]>>;
+    static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
+    let kept = KEPT.get_or_init(Mutex::default);
+    let key = (line.to_string(), face, [px.to_bits(), spacing.to_bits(), crate::fonts::font_generation()]);
+    if let Some(b) = kept.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return *b;
+    }
+    let b = crate::boxes_extent(&outline_boxes(line, px, face, spacing).concat());
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= 4096 {
+        kept.clear();
+    }
+    kept.insert(key, b);
+    b
+}
+
+/// Where a label's name is underlined (#4825), in points from the label's centre: the left and
+/// right of its last line's letters (a line with none, as after a break at the end, left out), and how far down the line is drawn, as far under names that
+/// reach below the baseline as under those that don't, and clear of a halo. None for a label
+/// turned, curved or with a background, whose line is always the simple one.
+pub(crate) fn underline(l: &PlacedLabel) -> Option<[f32; 3]> {
+    if l.angle.is_some_and(|a| a.abs() > 1e-3) || !l.glyphs.is_empty() || background_box(l).is_some() {
+        return None;
+    }
+    let (px, face) = (l.size * 1.33, label_face(l));
+    let ink = |text: &str, spacing: f32| ink_extent(text, px, face, spacing);
+    let of = |(line, left, _, y)| Some((ink(line, l.spacing * 1.33)?, left, y));
+    let (b, left, y) = placed_lines(l, 1.0).into_iter().rev().find_map(of)?;
+    let low = ink("g", 0.0).map_or(b[3], |g| g[3].max(b[3]));
+    let off = (crate::label_line::LETTER_GAP / 2.0).max(drawn_halo_reach(l)) + CALLOUT_WIDTH / 2.0;
+    let (left, y) = (left - l.center_x(), y - l.y);
+    Some([left + b[0], left + b[2] + thickening(l, px), y + low + off])
 }
 
 /// Draws `text` from `left` (pixels), its line centred on `cy`, at `px` in `face` with `spacing`
@@ -771,7 +929,16 @@ fn slanted_glyph(pm: &mut Canvas, og: &ab_glyph::OutlinedGlyph, base: f32, color
     let left = shift(bb.min.x, bb.max.y).min(shift(bb.min.x, bb.min.y)).floor();
     let right = shift(bb.max.x, bb.min.y).max(shift(bb.max.x, bb.max.y)).ceil() + 1.0;
     let (w, h) = ((right - left).max(0.0) as usize + 1, bb.height().max(0.0).ceil() as usize + 1);
-    let Some(mut acc) = w.checked_mul(h).filter(|n| *n <= MAX_SLANTED_PIXELS).map(|n| vec![0.0f32; n]) else { return };
+    let Some(n) = w.checked_mul(h).filter(|n| *n <= MAX_SLANTED_PIXELS) else { return };
+    #[cfg(test)]
+    let acc = if SLANTED_GLYPH_FAILS.get() { None } else { reserved::<f32>(n) };
+    #[cfg(not(test))]
+    let acc = reserved::<f32>(n);
+    let Some(mut acc) = acc else {
+        pm.mark_allocation_failed();
+        return;
+    };
+    acc.resize(n, 0.0);
     og.draw(|gx, gy, cov| {
         let s = shift(bb.min.x + gx as f32, bb.min.y + gy as f32);
         let (ix, frac) = (s.floor(), s - s.floor());
@@ -798,6 +965,11 @@ fn slanted_glyph(pm: &mut Canvas, og: &ab_glyph::OutlinedGlyph, base: f32, color
 /// along a street) is drawn upright into a picture of its own, which is turned into place.
 pub fn draw(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
     draw_callout(pm, l, ppp);
+    draw_label_text(pm, l, ppp);
+}
+
+/// Draws a placed label as [`draw`] does, but for its callout's line.
+pub(crate) fn draw_label_text(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
     // Curved along a line: each character turned into its place, every character's halo
     // first, so none covers the letter before it.
     if !l.glyphs.is_empty() {
@@ -818,13 +990,17 @@ pub fn draw(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
     }
 }
 
-/// A label's callout line, from its feature to the edge of its text, under the text (and its
-/// halo under the line, so it shows over the map).
-fn draw_callout(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
+/// A label's callout line, from its feature to its text, under the text, with the dot it starts at
+/// on a polygon's and its name's underline (and its halo under them, so they show over the map).
+pub(crate) fn draw_callout(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
     let Some([x0, y0, x1, y1]) = l.collide.callout else { return };
     let mut pb = tiny_skia::PathBuilder::new();
     pb.move_to((l.x + x0) * ppp, (l.y + y0) * ppp);
     pb.line_to((l.x + x1) * ppp, (l.y + y1) * ppp);
+    if let Some([x0, y0, x1, y1]) = l.collide.underline {
+        pb.move_to((l.x + x0) * ppp, (l.y + y0) * ppp);
+        pb.line_to((l.x + x1) * ppp, (l.y + y1) * ppp);
+    }
     let Some(path) = pb.finish() else { return };
     let width = (CALLOUT_WIDTH * ppp).max(0.5);
     let inks = l.halo.map(|h| (h, width + 2.0 * ppp)).into_iter().chain([(l.color, width)]);
@@ -834,6 +1010,15 @@ fn draw_callout(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
         paint.anti_alias = true;
         let stroke = tiny_skia::Stroke { width: w, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
         pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        if l.collide.callout_dot
+            && let Some(dot) = tiny_skia::PathBuilder::from_circle(
+                (l.x + x0) * ppp,
+                (l.y + y0) * ppp,
+                crate::label_line::CALLOUT_DOT * ppp + (w - width) / 2.0,
+            )
+        {
+            pm.fill_path(&dot, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        }
     }
 }
 
@@ -870,32 +1055,33 @@ fn draw_turned(pm: &mut Canvas, l: &PlacedLabel, angle: f32, ppp: f32, ink: Ink)
         pm.with_transform(t, |c| draw_upright(c, &upright, ppp, ink));
         return;
     }
-    let Some(mut pic) = Canvas::new(pw.max(1.0) as u32, ph.max(1.0) as u32) else { return };
+    let Some(mut pic) = Canvas::try_new(pw.max(1.0) as u32, ph.max(1.0) as u32) else {
+        pm.mark_allocation_failed();
+        return;
+    };
     draw_upright(&mut pic, &upright, ppp, ink);
+    if pic.allocation_failed() {
+        pm.mark_allocation_failed();
+        return;
+    }
     let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
     pm.draw_pixmap(0, 0, pic.pixmap().as_ref(), &paint, t, None);
 }
 
-/// Draws an upright label: its frame when selected, then its halo and text as `ink` says.
-fn draw_upright(pm: &mut Canvas, l: &PlacedLabel, ppp: f32, ink: Ink) {
-    let px = l.size * 1.33 * ppp;
+/// Each line of an upright label at `ppp` pixels a point: its text, its left edge (where the pen
+/// starts), its width, its centre y.
+///
+/// Several lines (#577) as the map view draws them: each aligned in a block as wide as the widest
+/// (from its left unless a text graphic says otherwise, #535), the block centred on the label's
+/// point. Each line is measured once: its width places it, the widest sizes the block.
+fn placed_lines(l: &PlacedLabel, ppp: f32) -> Vec<(&str, f32, f32, f32)> {
     let (cx, cy) = (l.center_x() * ppp, l.y * ppp);
-    // Several lines (#577) as the map view draws them: each aligned in a block as wide as the
-    // widest (from its left unless a text graphic says otherwise, #535), the block centred on the
-    // label's point. Each line is measured once: its width places it, the widest sizes the block.
     let widths: Vec<(&str, f32)> = lines(&l.text).map(|line| (line, line_width(l, line, ppp))).collect();
     let (n, line_h) = (widths.len(), line_pitch(l.size) * ppp);
     let w = widths.iter().map(|(_, lw)| *lw).fold(0.0, f32::max);
-    if l.framed {
-        let [x0, y0, x1, y1] = frame_box(l).map(|v| v * ppp);
-        if let Some(r) = Rect::from_ltrb(x0, y0, x1, y1) {
-            frame(pm, r, ppp);
-        }
-    }
     let top = cy - n.saturating_sub(1) as f32 * line_h / 2.0;
-    // Each line: its text, its left edge (where the pen starts), its width, its centre y.
-    let placed: Vec<(&str, f32, f32, f32)> = widths
-        .iter()
+    widths
+        .into_iter()
         .enumerate()
         .map(|(i, (line, lw))| {
             let free = match l.line_align {
@@ -903,9 +1089,23 @@ fn draw_upright(pm: &mut Canvas, l: &PlacedLabel, ppp: f32, ink: Ink) {
                 TextAlign::Center => (w - lw) / 2.0,
                 TextAlign::Right => w - lw,
             };
-            (*line, cx - w / 2.0 + free, *lw, top + i as f32 * line_h)
+            (line, cx - w / 2.0 + free, lw, top + i as f32 * line_h)
         })
-        .collect();
+        .collect()
+}
+
+/// Draws an upright label: its frame when selected, then its halo and text as `ink` says.
+fn draw_upright(pm: &mut Canvas, l: &PlacedLabel, ppp: f32, ink: Ink) {
+    let px = l.size * 1.33 * ppp;
+    let placed = placed_lines(l, ppp);
+    let (n, line_h) = (placed.len(), line_pitch(l.size) * ppp);
+    if l.framed {
+        let [x0, y0, x1, y1] = frame_box(l).map(|v| v * ppp);
+        if let Some(r) = Rect::from_ltrb(x0, y0, x1, y1) {
+            frame(pm, r, ppp);
+        }
+    }
+    let top = l.y * ppp - n.saturating_sub(1) as f32 * line_h / 2.0;
     let (styled, spacing) = (styled(l), l.spacing * 1.33 * ppp);
     // Bold with no heavier face to draw it in: each line drawn again a little to its right.
     let thick = thickening(l, px);
@@ -1109,14 +1309,25 @@ fn halo_seed(cover: &[f32], w: usize, h: usize, x: usize, y: usize) -> bool {
 /// from each pixel to the nearest seed pixel ([`halo_seed`]) is exact (a squared Euclidean
 /// distance transform, Felzenszwalb and Huttenlocher), so the work grows with the mask's area,
 /// not with the halo's width.
-fn spread(mask: &Pixmap, r: f32) -> Vec<f32> {
+/// Its buffers, about 16 bytes a pixel of the mask, are reserved without aborting: `None` when one
+/// can't be allocated.
+fn spread(mask: &Pixmap, r: f32) -> Option<Vec<f32>> {
     const FAR: f64 = 1e20;
+    #[cfg(test)]
+    if SPREAD_FAILS.get() {
+        return None;
+    }
     let (w, h) = (mask.width() as usize, mask.height() as usize);
-    let cover: Vec<f32> = mask.pixels().iter().map(|p| f32::from(p.alpha()) / 255.0).collect();
-    let mut d: Vec<f64> = (0..w * h).map(|i| if halo_seed(&cover, w, h, i % w, i / w) { 0.0 } else { FAR }).collect();
-    let mut edt = Edt::default();
+    let n = w.checked_mul(h)?;
+    let mut cover: Vec<f32> = reserved(n)?;
+    cover.extend(mask.pixels().iter().map(|p| f32::from(p.alpha()) / 255.0));
+    let mut d: Vec<f64> = reserved(n)?;
+    d.extend((0..n).map(|i| if halo_seed(&cover, w, h, i % w, i / w) { 0.0 } else { FAR }));
+    // Room for the longest line, columns and rows alike, so no run grows a buffer.
+    let mut edt = Edt::with_room(w.max(h))?;
     // Down each column, then along each row.
-    let mut col = vec![FAR; h];
+    let mut col: Vec<f64> = reserved(h)?;
+    col.resize(h, FAR);
     for x in 0..w {
         for (y, c) in col.iter_mut().enumerate() {
             *c = d.get(y * w + x).copied().unwrap_or(FAR);
@@ -1133,7 +1344,24 @@ fn spread(mask: &Pixmap, r: f32) -> Vec<f32> {
             row.copy_from_slice(done);
         }
     }
-    cover.iter().zip(&d).map(|(&c, &d2)| c.max((r + 0.5 - d2.sqrt() as f32).clamp(0.0, 1.0))).collect()
+    let mut out: Vec<f32> = reserved(n)?;
+    out.extend(cover.iter().zip(&d).map(|(&c, &d2)| c.max((r + 0.5 - d2.sqrt() as f32).clamp(0.0, 1.0))));
+    Some(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: [`spread`] fails, as when its buffers can't be allocated.
+    static SPREAD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: [`slanted_glyph`] fails to reserve its coverage buffer.
+    static SLANTED_GLYPH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An empty vector with room for `n` items, reserved without aborting.
+fn reserved<T>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    Some(v)
 }
 
 /// The one-dimensional squared distance transform (the lower envelope of parabolas), its buffers
@@ -1146,6 +1374,11 @@ struct Edt {
 }
 
 impl Edt {
+    /// One whose buffers have room for lines up to `n` long, reserved without aborting.
+    fn with_room(n: usize) -> Option<Edt> {
+        Some(Edt { v: reserved(n.max(1))?, z: reserved(n.checked_add(1)?)?, out: reserved(n)? })
+    }
+
     /// For each `q`, the least `(q - p)² + f[p]` over `p`.
     fn run(&mut self, f: &[f64]) -> &[f64] {
         let n = f.len();
@@ -1526,12 +1759,25 @@ fn spread_halo(pm: &mut Canvas, bounds: [f32; 4], px: f32, r: f32, color: Rgba, 
     let (x0, y0) = ((x0 - pad).max(-pad).floor(), (y0 - pad).max(-pad).floor());
     let (x1, y1) = ((x1 + pad).min(pw + pad).ceil(), (y1 + pad).min(ph + pad).ceil());
     // (None at all for a halo no wider than nothing.)
-    if let Some(mut mask) = (r > 0.0 && x1 > x0 && y1 > y0).then(|| Canvas::new((x1 - x0) as u32, (y1 - y0) as u32)).flatten() {
-        draw(&mut mask, (-x0, -y0));
-        let (w, cover) = (mask.width() as usize, spread(mask.pixmap(), r));
-        for (i, c) in cover.into_iter().enumerate() {
-            blend_on(pm, x0 as i32 + (i % w) as i32, y0 as i32 + (i / w) as i32, color, c);
-        }
+    if !(r > 0.0 && x1 > x0 && y1 > y0) {
+        return;
+    }
+    let Some(mut mask) = Canvas::try_new((x1 - x0) as u32, (y1 - y0) as u32) else {
+        pm.mark_allocation_failed();
+        return;
+    };
+    draw(&mut mask, (-x0, -y0));
+    if mask.allocation_failed() {
+        pm.mark_allocation_failed();
+        return;
+    }
+    let Some(cover) = spread(mask.pixmap(), r) else {
+        pm.mark_allocation_failed();
+        return;
+    };
+    let w = mask.width() as usize;
+    for (i, c) in cover.into_iter().enumerate() {
+        blend_on(pm, x0 as i32 + (i % w) as i32, y0 as i32 + (i / w) as i32, color, c);
     }
 }
 
@@ -1579,6 +1825,63 @@ fn keep_halo(pm: &mut Canvas, r: f32, color: Rgba, draw: impl FnOnce(&mut Canvas
 mod spread_tests {
     use super::*;
 
+    #[test]
+    fn turned_label_allocation_failure_marks_its_canvas_incomplete() {
+        let mut label = crate::tests::label("Turned", 50.0, None, 0.0);
+        (label.y, label.size) = (50.0, 14.0);
+        let ppp = 1.0;
+        let (w, h) = (label_width(&label), block_height(&label.text, label.size).max(line_pitch(label.size)));
+        let pad = 4.0
+            + label.size * 0.5
+            + drawn_halo_reach(&label).min(MAX_HALO_PX / ppp)
+            + background_reach(&label).into_iter().fold(0.0, f32::max);
+        let side = (((w + 2.0 * pad) * ppp).ceil() as u32, ((h + 2.0 * pad) * ppp).ceil() as u32);
+        let mut canvas = Canvas::new(120, 100).unwrap();
+        crate::canvas::FAIL_SIDE.set(Some(side));
+        draw_turned(&mut canvas, &label, 0.4, ppp, Ink::Both);
+        crate::canvas::FAIL_SIDE.set(None);
+        assert!(canvas.allocation_failed());
+    }
+
+    #[test]
+    fn halo_mask_allocation_failure_marks_its_canvas_incomplete() {
+        let mut canvas = Canvas::new(100, 100).unwrap();
+        crate::canvas::FAIL_SIDE.set(Some((26, 26)));
+        spread_halo(&mut canvas, [10.0, 10.0, 20.0, 20.0], 10.0, 2.0, Rgba::rgb(0, 0, 0), |_, _| {});
+        crate::canvas::FAIL_SIDE.set(None);
+        assert!(canvas.allocation_failed());
+    }
+
+    /// The halo's spread buffers are reserved without aborting: when they can't be allocated after
+    /// the mask was, the canvas is marked.
+    #[test]
+    fn halo_spread_allocation_failure_marks_its_canvas_incomplete() {
+        let mut canvas = Canvas::new(100, 100).unwrap();
+        SPREAD_FAILS.set(true);
+        spread_halo(&mut canvas, [10.0, 10.0, 20.0, 20.0], 10.0, 2.0, Rgba::rgb(0, 0, 0), |_, _| {});
+        SPREAD_FAILS.set(false);
+        assert!(canvas.allocation_failed());
+        let mut drawn = Canvas::new(100, 100).unwrap();
+        spread_halo(&mut drawn, [10.0, 10.0, 20.0, 20.0], 10.0, 2.0, Rgba::rgb(0, 0, 0), |_, _| {});
+        assert!(!drawn.allocation_failed());
+    }
+
+    /// A synthetic italic's coverage buffer is reserved without aborting: when it can't be
+    /// allocated, the canvas is marked; otherwise the italic draws.
+    #[test]
+    fn slanted_glyph_allocation_failure_marks_its_canvas_incomplete() {
+        let face = Face { italic: true, ..Face::default() };
+        let mut canvas = Canvas::new(100, 100).unwrap();
+        SLANTED_GLYPH_FAILS.set(true);
+        styled_at(&mut canvas, "Italic", 4.0, 50.0, 24.0, Rgba::rgb(0, 0, 0), face, 0.0);
+        SLANTED_GLYPH_FAILS.set(false);
+        assert!(canvas.allocation_failed());
+        let mut drawn = Canvas::new(100, 100).unwrap();
+        styled_at(&mut drawn, "Italic", 4.0, 50.0, 24.0, Rgba::rgb(0, 0, 0), face, 0.0);
+        assert!(!drawn.allocation_failed());
+        assert!(drawn.pixmap().pixels().iter().any(|p| p.alpha() > 0));
+    }
+
     /// A mask with letter-like strokes: solid and partly covered pixels, and empty rows and columns.
     fn mask(w: u32, h: u32) -> Pixmap {
         let mut pm = Pixmap::new(w, h).unwrap();
@@ -1615,14 +1918,14 @@ mod spread_tests {
     fn the_spread_is_the_direct_reading() {
         let m = mask(32, 22);
         for r in [0.3, 0.6, 1.0, 2.3, 4.5, 7.0, 40.0] {
-            let (fast, direct) = (spread(&m, r), spread_direct(&m, r));
+            let (fast, direct) = (spread(&m, r).unwrap(), spread_direct(&m, r));
             let worst = fast.iter().zip(&direct).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(worst < 1e-4, "r {r}: off by {worst}");
         }
         // An empty mask (no letters) spreads nothing, and a mask of one row or column works.
-        assert!(spread(&Pixmap::new(9, 7).unwrap(), 3.0).iter().all(|&c| c == 0.0));
+        assert!(spread(&Pixmap::new(9, 7).unwrap(), 3.0).unwrap().iter().all(|&c| c == 0.0));
         let line = mask(32, 1);
-        assert_eq!(spread(&line, 2.0).len(), 32);
+        assert_eq!(spread(&line, 2.0).unwrap().len(), 32);
     }
 
     /// Strokes thinner than a pixel (such as 4 pt text at 72 dpi on macOS and Windows, #3711)
@@ -1652,26 +1955,26 @@ mod spread_tests {
         // both centred and split stems keep the same halo width.
         let split_pm = with_pixels(24, 12, &[(10, 4, 50), (11, 4, 50), (10, 5, 56), (11, 5, 56), (10, 6, 52), (11, 6, 52)]);
         assert_eq!(seeds_of(&split_pm), vec![(11, 4), (11, 5), (11, 6)]);
-        let centred = spread(&with_pixels(24, 12, &[(10, 4, 100), (10, 5, 112), (10, 6, 104)]), 4.0);
-        let split = spread(&split_pm, 4.0);
+        let centred = spread(&with_pixels(24, 12, &[(10, 4, 100), (10, 5, 112), (10, 6, 104)]), 4.0).unwrap();
+        let split = spread(&split_pm, 4.0).unwrap();
         let ((cl, cr), (sl, sr)) = (span(&centred, 24, 5), span(&split, 24, 5));
         assert_eq!(cr - cl, sr - sl);
         // Horizontal bar of total coverage 0.39..0.44 px split across rows 5 and 6 seeds row 6 alone.
         let bar_pm = with_pixels(24, 16, &[(9, 5, 50), (9, 6, 50), (10, 5, 56), (10, 6, 56), (11, 5, 52), (11, 6, 52)]);
         assert_eq!(seeds_of(&bar_pm), vec![(9, 6), (10, 6), (11, 6)]);
-        let bar = spread(&bar_pm, 4.0);
+        let bar = spread(&bar_pm, 4.0).unwrap();
         let col: Vec<f32> = (0..16).map(|y| bar[y * 24 + 10]).collect();
         assert_eq!(col.iter().rposition(|&c| c >= 0.5).unwrap() - col.iter().position(|&c| c >= 0.5).unwrap(), cr - cl);
         // A dot split equally across 2 × 2 pixels keeps one seed pixel, like a centred dot.
         let dot_split_pm = with_pixels(20, 20, &[(10, 10, 25), (11, 10, 25), (10, 11, 25), (11, 11, 25)]);
         assert_eq!(seeds_of(&dot_split_pm), vec![(11, 11)]);
-        let dot_centred = spread(&with_pixels(20, 20, &[(10, 10, 100)]), 4.0);
-        let dot_split = spread(&dot_split_pm, 4.0);
+        let dot_centred = spread(&with_pixels(20, 20, &[(10, 10, 100)]), 4.0).unwrap();
+        let dot_split = spread(&dot_split_pm, 4.0).unwrap();
         assert_eq!(span(&dot_centred, 20, 10).1 - span(&dot_centred, 20, 10).0, span(&dot_split, 20, 11).1 - span(&dot_split, 20, 11).0);
         // 1-pixel, non-monotone noisy 2-pixel, 2-pixel corner, and 5-pixel radial soft outer
         // fringes around `>= 0.5` strokes add no seed beyond `cover >= 0.5`.
-        let bare = spread(&with_pixels(20, 20, &[(10, 10, 255)]), 3.0);
-        let fringed = spread(&with_pixels(20, 20, &[(10, 10, 255), (11, 10, 110), (9, 10, 80), (10, 9, 110), (11, 9, 90)]), 3.0);
+        let bare = spread(&with_pixels(20, 20, &[(10, 10, 255)]), 3.0).unwrap();
+        let fringed = spread(&with_pixels(20, 20, &[(10, 10, 255), (11, 10, 110), (9, 10, 80), (10, 9, 110), (11, 9, 90)]), 3.0).unwrap();
         assert_eq!(bare, fringed);
         let mut solid_stem = Vec::new();
         let mut noisy_fringe = Vec::new();
@@ -1693,7 +1996,7 @@ mod spread_tests {
         }
         let (hard_box_pm, soft_box_pm) = (with_pixels(24, 20, &hard_box), with_pixels(24, 20, &soft_box));
         assert_eq!(seeds_of(&soft_box_pm), seeds_of(&hard_box_pm));
-        assert_eq!(span(&spread(&soft_box_pm, 4.0), 24, 10), span(&spread(&hard_box_pm, 4.0), 24, 10));
+        assert_eq!(span(&spread(&soft_box_pm, 4.0).unwrap(), 24, 10), span(&spread(&hard_box_pm, 4.0).unwrap(), 24, 10));
         let mut soft_disc = Pixmap::new(28, 28).unwrap();
         for y in 0..28u32 {
             for x in 0..28u32 {
@@ -1847,6 +2150,34 @@ mod coverage_tests {
                 assert!((dx - thick * angle.cos()).abs() < 1e-3 && (dy - thick * angle.sin()).abs() < 1e-3);
                 assert!(!runs[0].decorative && runs[1].decorative, "the extra visual strike does not duplicate accessible text");
             }
+        }
+    }
+
+    /// The boxes a label's line ends by hold the second strike of a synthetic bold too (#4825).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn letter_boxes_hold_a_synthetic_bolds_second_strike() {
+        if std::env::var_os("RUSTGIS_BOLD_BOXES_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "text::coverage_tests::letter_boxes_hold_a_synthetic_bolds_second_strike", "--nocapture"])
+                .env("RUSTGIS_BOLD_BOXES_CHILD", "1")
+                .env("RUSTGIS_BUILTIN_FONTS", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the child ran no test");
+            return;
+        }
+        for bold in [false, true] {
+            let mut label = crate::tests::label("l", 100.0, None, 0.0);
+            (label.y, label.size, label.bold, label.halo) = (100.0, 72.0, bold, None);
+            assert_eq!(super::thickening(&label, label.size * 1.33) > 1.0, bold);
+            let mut pm = crate::Canvas::new(200, 200).unwrap();
+            super::draw(&mut pm, &label, 1.0);
+            let inked = pm.pixels().pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 127).map(|(i, _)| i % 200);
+            let ink = inked.max().unwrap() as f32 + 1.0;
+            let boxes = crate::boxes_extent(&super::letter_boxes(&label)).unwrap()[2] + label.center_x();
+            assert!((ink - boxes).abs() < 1.0, "bold {bold}: ink to {ink}, boxes to {boxes}");
         }
     }
 

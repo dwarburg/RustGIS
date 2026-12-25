@@ -485,8 +485,7 @@ fn transient_input(id: &str, p: &Value, map_uses_view: bool) -> Option<Stop> {
         "layout.addFrame" | "layout.publication" => Some(Stop::View),
         "layout.new" if text("template").unwrap_or("map") != "blank" => Some(Stop::View),
         "map.new" if map_uses_view => Some(Stop::View),
-        "layer.paste" | "layer.pasteSymbology" => Some(Stop::Clipboard),
-        "edit.paste" | "edit.pasteSpecial" if text("text").is_none_or(|t| t.trim().is_empty()) => Some(Stop::Clipboard),
+        _ if crate::cmd::clipboard::pastes_session_clipboard(id, p) => Some(Stop::Clipboard),
         _ => None,
     }
 }
@@ -574,7 +573,7 @@ impl Session {
         use std::mem::take;
         crate::cmd::project::install_replayed_project(self, take(&mut recovered.project))?;
         crate::cmd::connections::resolve_project(self);
-        for notice in recovered.notices {
+        for notice in recovered.take_said(crate::notice_text::NoticeText::term("Recover Project")) {
             self.relay_notice(notice);
         }
         let offset = self.states;

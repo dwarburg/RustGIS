@@ -101,7 +101,8 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     } else {
         ("round", "round blocks")
     };
-    let exaggeration = t.exaggeration;
+    // What the heights are stretched by, which the model's `extras` say.
+    let exaggeration = rustgis_map::view::drawn_exaggeration(t.exaggeration);
     Ok(Box::new(move || {
         let mut notes = Vec::new();
         let mut draw_notes = Vec::new();
@@ -124,10 +125,11 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             // patterns at the ground texture's pixel size; plain walls keep their colour.
             let mut flat = rustgis_render::flat_walls(&map, &ground, &block, res, k, model.tops);
             let Model { ground: ground_mesh, walls, base, grid: (nx, ny), missing, pending, .. } = model;
+            let no_limit = rustgis_data::capped::Limit::none();
             // The pictures are let go once encoded, before the ground's texture is drawn.
             let (walls, sides) = match flat.pictures.take() {
                 Some(pictures) => {
-                    let pngs = pictures.iter().map(|p| p.encode_png().map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+                    let pngs = pictures.iter().map(|p| rustgis_render::png::within(p, &no_limit)).collect::<Result<Vec<_>, _>>()?;
                     (walls.into(), pngs)
                 }
                 None => {
@@ -145,7 +147,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             let view = rustgis_render::View { width: tw, height: th, pixels_per_point: 1.0, camera, sky: false };
             let placed = rustgis_render::render_placed(&mut map, &view)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let png = placed.pixmap.encode_png().map_err(|e| e.to_string())?;
+            let png = rustgis_render::png::within(&placed.pixmap, &no_limit)?;
             let sw = rustgis_geom::merc_to_lonlat(Coord::new(x0, y0));
             let extras = json!({
                 "origin": [sw.x, sw.y],
@@ -156,7 +158,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             });
             let bytes = gltf([&ground_mesh, &base], &walls, &png, &sides, block.walls, glb, extras)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+            rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
             let warn = rustgis_data::diagnostics::Severity::Warning;
             for (part, gaps) in [("the texture", placed.gaps), ("the walls' texture", flat.gaps)] {
                 let target = format!("{path}: {part}");

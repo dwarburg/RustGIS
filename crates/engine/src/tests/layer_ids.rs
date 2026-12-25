@@ -35,7 +35,7 @@ fn rasters(s: &Session) -> Value {
         let sum: f64 = r.bands.iter().flat_map(|b| &b.data).filter(|v| v.is_finite()).map(|v| f64::from(*v)).sum();
         json!([r.width, r.height, format!("{:?}", r.transform), sum])
     };
-    s.map().layers.iter().filter_map(|l| Some(json!([l.name, of(l.raster.as_ref()?.data.as_ref()?)]))).collect()
+    s.map().layers.iter().filter_map(|l| Some(json!([l.name, of(l.raster.as_ref()?.preview_ok("test fixture")?)]))).collect()
 }
 
 fn dem(_: &Session, dem: u32) -> u32 {
@@ -194,6 +194,18 @@ fn an_id_whose_name_another_layer_has_is_refused_where_the_name_is_looked_up() {
     }
     // The layer the name finds is the one the id gives.
     s.run("raster.editPixels", &json!({"layer": found, "polygon": square, "value": 1})).unwrap();
+    // A profile reads the raster its id gives, whichever one the name finds (#4597): the pixels
+    // just edited are the first one's only.
+    let mut lowest = |layer: Value| {
+        let p = s.run("profile.create", &json!({"layer": layer, "points": [[10.008, 45.01], [10.012, 45.01]]})).unwrap();
+        p["min"].as_f64().unwrap()
+    };
+    for layer in [json!("dem"), json!(found)] {
+        assert!((lowest(layer.clone()) - 1.0).abs() < 1e-6, "{layer} gives the edited raster");
+    }
+    for layer in [json!(other), json!(other.to_string())] {
+        assert!(lowest(layer.clone()) > 1.0, "{layer} gives the other raster");
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@ use std::mem::size_of;
 use geo::{Coord as GC, LineString, Polygon, Rect, Validation};
 use rustgis_data::capped::Limit;
 use rustgis_data::overlay::Overlay as _;
-use rustgis_data::{Coord, Dataset, FieldType, Geometry, Value};
+use rustgis_data::{Coord, Dataset, FieldType, Geometry, ValueRef};
 
 use crate::{mvt, pmtiles};
 
@@ -104,7 +104,7 @@ pub fn export_within(
             continue;
         };
         let prop_size = dataset.fields.iter().zip(feature.values()).try_fold(0usize, |n, (field, value)| {
-            let text = if let Value::Text(s) = value { s.len() } else { 16 };
+            let text = if let ValueRef::Text(s) = value { s.len() } else { 16 };
             n.checked_add(field.name.len()).and_then(|n| n.checked_add(text)).and_then(|n| n.checked_add(128)).ok_or(MEMORY_ERROR)
         })?;
         let property_reserve = product(prop_size, 8)?;
@@ -314,20 +314,20 @@ fn input_size(ds: &Dataset) -> Result<usize, String> {
     product(b.used, 2)
 }
 
-fn properties<'a>(ds: &Dataset, attrs: impl Iterator<Item = &'a Value>) -> Result<Vec<(String, mvt::Value)>, String> {
+fn properties<'a>(ds: &Dataset, attrs: impl Iterator<Item = ValueRef<'a>>) -> Result<Vec<(String, mvt::Value)>, String> {
     let mut out = Vec::new();
     for (field, value) in ds.fields.iter().zip(attrs) {
         let value = match value {
-            Value::Null => continue,
-            Value::Int(i) if i.unsigned_abs() > (1u64 << 53) => {
+            ValueRef::Null => continue,
+            ValueRef::Int(i) if i.unsigned_abs() > (1u64 << 53) => {
                 return Err(format!("field '{}' contains an integer outside the exact ±2^53 range", field.name));
             }
-            Value::Int(i) => mvt::Value::Number(*i as f64),
-            Value::Float(f) if !f.is_finite() => return Err(format!("field '{}' contains a non-finite number", field.name)),
-            Value::Float(f) => mvt::Value::Number(*f),
-            Value::Text(s) => mvt::Value::String(s.clone()),
-            Value::Bool(b) => mvt::Value::Bool(*b),
-            Value::Date(_) | Value::DateTime(_) => mvt::Value::String(value.to_string()),
+            ValueRef::Int(i) => mvt::Value::Number(i as f64),
+            ValueRef::Float(f) if !f.is_finite() => return Err(format!("field '{}' contains a non-finite number", field.name)),
+            ValueRef::Float(f) => mvt::Value::Number(f),
+            ValueRef::Text(s) => mvt::Value::String(s.to_owned()),
+            ValueRef::Bool(b) => mvt::Value::Bool(b),
+            ValueRef::Date(_) | ValueRef::DateTime(_) => mvt::Value::String(value.to_string()),
         };
         out.push((field.name.clone(), value));
     }
@@ -655,11 +655,11 @@ fn clip_segment(a: GC<f64>, b: GC<f64>, r: [f64; 4]) -> Option<(GC<f64>, GC<f64>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustgis_data::{Feature, Field, GeometryType};
+    use rustgis_data::{Feature, Field, GeometryType, Value};
 
     fn dataset(geometry: Geometry) -> Dataset {
         let mut ds = Dataset::new("Deterministic export", geometry.kind(), vec![]);
-        ds.features.push_row(Feature { id: u64::MAX, geometry: Some(geometry), attrs: vec![] });
+        ds.features.push_row(Feature::new(u64::MAX, Some(geometry), vec![]));
         ds
     }
     fn coords(points: &[(f64, f64)]) -> Vec<Coord> {
@@ -765,10 +765,8 @@ mod tests {
         let mut ds = Dataset::new("Attributed points", GeometryType::Point, vec![]);
         ds.fields = (0..10).map(|i| Field::new(format!("f{i}"), FieldType::Text)).collect();
         ds.features = (0..8_000)
-            .map(|id| Feature {
-                id,
-                geometry: Some(Geometry::Point(Coord::new(20.0, 30.0))),
-                attrs: (0..10).map(|i| Value::Text(format!("v{i}"))).collect(),
+            .map(|id| {
+                Feature::new(id, Some(Geometry::Point(Coord::new(20.0, 30.0))), (0..10).map(|i| Value::Text(format!("v{i}"))).collect())
             })
             .collect();
         // Retained properties and encoder scratch fit, but retaining every feature's
@@ -802,11 +800,11 @@ mod tests {
         let valid = export(&ds, &[], 0, 0, "polygons")?;
         assert_eq!(only_tile(&valid.bytes)?.layers[0].features[0].id, Some(7));
         let invalid_id = 98_765_432;
-        ds.features.push_row(Feature {
-            id: invalid_id,
-            geometry: Some(Geometry::Polygon(vec![vec![coords(&[(30.0, 10.0), (40.0, 20.0), (30.0, 20.0), (40.0, 10.0), (30.0, 10.0)])]])),
-            attrs: vec![],
-        });
+        ds.features.push_row(Feature::new(
+            invalid_id,
+            Some(Geometry::Polygon(vec![vec![coords(&[(30.0, 10.0), (40.0, 20.0), (30.0, 20.0), (40.0, 10.0), (30.0, 10.0)])]])),
+            vec![],
+        ));
         let error = match export(&ds, &[], 0, 0, "polygons") {
             Ok(_) => return Err("invalid polygon returned an archive instead of rejecting the whole export".into()),
             Err(error) => error,
@@ -1056,7 +1054,7 @@ mod tests {
     #[test]
     fn selected_rows_multipart_and_invalid_coordinates() -> Result<(), String> {
         let mut ds = dataset(Geometry::MultiPoint(coords(&[(1.0, 2.0), (3.0, 4.0)])));
-        ds.features.push_row(Feature { id: 42, geometry: Some(Geometry::Point(Coord::new(10.0, 20.0))), attrs: vec![] });
+        ds.features.push_row(Feature::new(42, Some(Geometry::Point(Coord::new(10.0, 20.0))), vec![]));
         let selected = export(&ds, &[1], 0, 0, "test")?;
         assert_eq!(only_tile(&selected.bytes)?.layers[0].features[0].id, Some(42));
         assert!(export(&ds, &[2], 0, 0, "test").is_err());

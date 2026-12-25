@@ -356,6 +356,35 @@ fn a_note_past_many_past_the_cap_can_be_withdrawn() {
     assert_eq!(closing(&merged).map(|c| c.1), Some(1), "under its old layer it isn't found");
     merged.forget("print layouts", NoteKind::Skipped, "provisional");
     assert_eq!(closing(&merged), None, "the closing note goes with its last note");
+    // A style remembers its own picture loss even past the cap, and withdraws that occurrence,
+    // including after renaming from its file's base name to the layer's name.
+    let mut pictures = Report::default();
+    for i in 0..MAX_NOTES {
+        pictures.approximated("other", format!("note {i}"));
+    }
+    let loss = rustgis_data::loss::LossCode::DroppedMarkerPicture;
+    let twice = format!("{0}{0}", svg_marker("missing.svg", ""));
+    let style = read_style(&marker_qml("1", &twice), "stem", &mut pictures).unwrap();
+    assert!(pictures.images.is_empty(), "temporary image cache is cleared after parsing");
+    assert_eq!(style.picture_notes.values().copied().collect::<Vec<_>>(), [2], "kept once, with its count");
+    assert!(pictures.notes.iter().any(|n| n.loss == Some(loss)));
+    pictures.rename_layer("stem", "places");
+    style.not_pictured("places", &mut pictures);
+    assert!(!pictures.notes.iter().any(|n| n.loss == Some(loss)), "{:?}", pictures.notes.last());
+    // When the same note appears both past the cap and (after a withdrawal frees a slot) in the
+    // listed notes, withdrawing a style's count removes the listed entry and the remainder from past.
+    let mut split = Report::default();
+    for i in 0..MAX_NOTES {
+        split.approximated("other", format!("note {i}"));
+    }
+    let first = read_style(&marker_qml("1", &twice), "places", &mut split).unwrap();
+    // Free two slots (the closing note plus one listed note drop `notes.len()` below `MAX_NOTES`).
+    split.forget("other", NoteKind::Approximated, "note 0");
+    split.forget("other", NoteKind::Approximated, "note 1");
+    let second = read_style(&marker_qml("1", &svg_marker("missing.svg", "")), "places", &mut split).unwrap();
+    first.not_pictured("places", &mut split);
+    second.not_pictured("places", &mut split);
+    assert!(!split.notes.iter().any(|n| n.loss == Some(loss)), "{:?}", split.notes.last());
     // A report that never reached the cap has no closing note, and withdrawing changes nothing.
     let mut few = Report::default();
     few.approximated("a", "provisional");
@@ -414,7 +443,8 @@ fn merged_categories_and_dashes_carry_over() {
     let values: Vec<&str> = classes.iter().map(|c| c.0.as_str()).collect();
     assert_eq!(values, ["a", "c", "d"], "both values of the merged category, not \"all others\"");
     let listed: Vec<String> = s.renderer.as_ref().unwrap().legend().into_iter().map(|e| e.label).collect();
-    assert_eq!(listed, ["a", "c or d", crate::symbology::OTHER_VALUES], "one legend row for the merged category");
+    // (The rest keeps the label the style gives it.)
+    assert_eq!(listed, ["a", "c or d", "other"], "one legend row for the merged category");
     assert_eq!((classes[1].1.stroke, classes[2].1.stroke), (Rgba::rgb(20, 0, 0), Rgba::rgb(20, 0, 0)));
     assert_eq!(other.stroke, Rgba::rgb(30, 0, 0));
     assert_eq!(class_labels.get("c").map(String::as_str), Some("c or d"));
@@ -1449,6 +1479,8 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         }
     );
     assert!(report.notes.iter().any(|n| n.text.contains("saturation")));
@@ -1458,6 +1490,59 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
     for bad in [r#"<rasterrenderer type="singlebandgray" grayBand="0"/>"#, r#"<rasterrenderer type="paletted" band="99999999999"/>"#] {
         let (s, report) = read(bad, "");
         assert!(s.raster.is_none() && report.notes.iter().any(|n| n.text.contains("couldn't read")), "{bad}: {report:?}");
+    }
+}
+
+/// A raster's brightness, contrast, gamma, cumulative cut or deviations past what RustGIS takes is
+/// drawn as the nearest it does, and noted with both values and a loss code, as a file's are; at
+/// the ends of the ranges nothing is.
+#[test]
+fn raster_settings_past_rustgis_ranges_are_noted() {
+    use crate::raster::Stretch;
+    let read = |origin: &str, pipe: &str| {
+        let gray = format!(
+            r#"<rasterrenderer type="singlebandgray" grayBand="1"><minMaxOrigin><extent>UpdatedCanvas</extent>{origin}</minMaxOrigin>
+              <contrastEnhancement><minValue>10</minValue><maxValue>200</maxValue><algorithm>StretchToMinimumMaximum</algorithm></contrastEnhancement></rasterrenderer>"#
+        );
+        let mut report = Report::default();
+        let s = read_style(&raster_qml(&gray, pipe), "R", &mut report).unwrap().raster.unwrap();
+        let notes: Vec<_> = report.notes.into_iter().map(|n| (n.kind, n.loss, n.text)).collect();
+        (s, notes)
+    };
+    let cut = |lower: &str, upper: &str| {
+        format!(
+            "<limits>CumulativeCut</limits><cumulativeCutLower>{lower}</cumulativeCutLower><cumulativeCutUpper>{upper}</cumulativeCutUpper>"
+        )
+    };
+    let deviations = |n: &str| format!("<limits>StdDev</limits><stdDevFactor>{n}</stdDevFactor>");
+    let enhanced = |b: &str, c: &str, g: &str| format!(r#"<brightnesscontrast brightness="{b}" contrast="{c}" gamma="{g}"/>"#);
+    let noted =
+        |texts: &[&str]| texts.iter().map(|t| (NoteKind::Approximated, Some(LossCode::ChangedRepaired), t.to_string())).collect::<Vec<_>>();
+
+    let (s, notes) = read(&cut("0.6", "0.98"), &enhanced("300", "-101", "20"));
+    assert_eq!((s.brightness, s.contrast, s.gamma), (100.0, -100.0, 10.0));
+    assert!(matches!(s.stretch, Stretch::PercentClip { low: 49.0, high } if (high - 2.0).abs() < 1e-9), "{:?}", s.stretch);
+    assert_eq!(
+        notes,
+        noted(&[
+            "its raster brightness of 300, drawn as 255",
+            "its raster contrast of -101, drawn as -100",
+            "its raster gamma of 20, drawn as 10",
+            "its raster cumulative cut from 0.6 to 0.98, drawn from 0.49 to 0.98",
+        ])
+    );
+    let (s, notes) = read(&deviations("12"), "");
+    assert_eq!(s.stretch, Stretch::StandardDeviation { n: 10.0 });
+    assert_eq!(notes, noted(&["its raster stretch of 12 standard deviations, drawn as 10"]));
+    for (origin, pipe) in [
+        (cut("0", "1"), enhanced("255", "100", "10")),
+        (cut("0.49", "0.51"), enhanced("-255", "-100", "0.1")),
+        (deviations("0.1"), String::new()),
+        (deviations("10"), String::new()),
+    ] {
+        let (mut s, notes) = read(&origin, &pipe);
+        assert_eq!(notes, [], "{origin} {pipe}");
+        assert_eq!(s.bring_into_range(), [], "{origin} {pipe}: it opens again as it is");
     }
 }
 
@@ -1668,6 +1753,60 @@ fn annotations_carry_over_as_graphics() {
     }
 }
 
+/// An annotation's line symbol of an arrow line is drawn as the arrow's body, in one colour.
+#[test]
+fn an_annotations_arrow_line_is_drawn_as_its_body() {
+    // The styled annotations' first line, its simple line swapped for an arrow line with no outline.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    let text = std::fs::read_to_string(root.join("annotations-styled.qgs")).unwrap();
+    let start = text.find(r#"<layer class="SimpleLine" enabled="1" id="{29d5d8ec"#).unwrap();
+    let end = start + text[start..].find("</layer>").unwrap() + "</layer>".len();
+    let arrow = format!(
+        r#"<layer class="ArrowLine" enabled="1" pass="0"><Option type="Map"><Option name="arrow_width" value="2"/><Option name="arrow_start_width" value="1"/></Option>{}</layer>"#,
+        arrow_fill("1", "200,100,0,255", "0,0,0,255", "0.3", "no")
+    );
+    let text = format!("{}{arrow}{}", &text[..start], &text[end..]);
+    let mut report = Report::default();
+    let project = read_project(&text, "/p/qgs", &mut report).unwrap();
+    let layer = project.layers.iter().find(|l| l.kind == "annotation").unwrap();
+    let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
+    assert_eq!(line.graphic.kind, "line");
+    // Its widest body (2 mm), not its outline's width, which it hasn't.
+    assert!((line.graphic.width.unwrap() - 2.0 * 96.0 / 25.4).abs() < 1e-3, "{line:?}");
+    // The fixture's one other plain symbol is said; the arrow isn't counted with it.
+    assert!(report.notes.iter().any(|n| n.text.starts_with("an annotation's symbol of dashes, offsets, patterns")), "{:?}", report.notes);
+    // Said as an arrow alone (not also as a plain symbol): its heads left out, with its code.
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("symbol with an arrow line, drawn as one plain line in its top layer's colour and width")
+                && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
+        "{:?}",
+        report.notes
+    );
+    // A body wider than a graphic's line goes is cut to it when it becomes one, said.
+    let wide = text.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
+    let mut report = Report::default();
+    let project = read_project(&wide, "/p/qgs", &mut report).unwrap();
+    let layer = project.layers.iter().find(|l| l.kind == "annotation").unwrap();
+    let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
+    assert!(crate::graphics::cut(&line.graphic), "{line:?}");
+    assert!(report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("line larger")), "{:?}", report.notes);
+    // An arrow with an offset, which the graphic's line hasn't, is said by the same one note (the
+    // plain note stays the fixture's one other symbol's: the arrow isn't counted in it).
+    let offset = text
+        .replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="2"/><Option name="offset" value="1"/>"#);
+    let mut report = Report::default();
+    read_project(&offset, "/p/qgs", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.starts_with("an annotation's symbol of dashes, offsets")), "{:?}", report.notes);
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("without heads, outline, offset, dashes, markers or the layers under it")),
+        "{:?}",
+        report.notes
+    );
+}
+
 /// A point text without an alignment (a file from before QGIS wrote one) is left aligned, as
 /// QGIS reads it; a picture naming no file and a huge font are noted.
 #[test]
@@ -1789,7 +1928,7 @@ fn every_corpus_file_reads() {
     };
     // Pin the corpus sizes so a regeneration cannot silently drop fixtures.
     let styles = files("generated/qml", &["qml"]);
-    assert_eq!(styles.len(), 137, "style corpus changed: {styles:?}");
+    assert_eq!(styles.len(), 143, "style corpus changed: {styles:?}");
     // Raster image markers' files are found from the style's folder and the project's.
     let mut read = |source: &str, _: Option<&SvgColours>| {
         use base64::Engine;
@@ -1804,6 +1943,11 @@ fn every_corpus_file_reads() {
         let dir = path.parent().unwrap().to_string_lossy().to_string();
         let mut report = Report::default();
         super::read_style(&text, "layer", &dir, &mut read, &mut report).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // A note coded as drawn otherwise is of that kind, so the import's summary counts it as
+        // the log does.
+        for n in report.notes.iter().filter(|n| n.loss.is_some_and(|c| c.spec().kind == rustgis_data::loss::LossKind::Approximated)) {
+            assert_eq!(n.kind, NoteKind::Approximated, "{}: {n:?}", path.display());
+        }
         // By the file's name: the checkout's own folders may contain anything.
         let name = path.file_name().unwrap().to_string_lossy();
         if name.starts_with("symbol-raster-marker-") {
@@ -1927,6 +2071,271 @@ fn marker_and_hashed_lines_carry_over_as_strokes_of_marks() {
     assert_eq!(s.line_strokes.unwrap()[1].markers.unwrap().at, Placements::VERTICES);
     let said = |kind: NoteKind, part: &str| report.notes.iter().any(|n| n.kind == kind && n.text.contains(part));
     assert!(said(NoteKind::Approximated, "curve points") && said(NoteKind::Skipped, "\"somethingnew\""), "{:?}", report.notes);
+}
+
+/// A line style of one arrow line, its settings `arrow` (QGIS's `Option`s) and its fill symbol's
+/// layers `fill`, as QGIS 4.4.0 saves them.
+fn arrow_qml(line_alpha: &str, arrow: &str, fill: &str) -> String {
+    format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols>
+      <symbol type="line" name="0" alpha="{line_alpha}">
+        <layer class="ArrowLine" enabled="1" pass="0"><Option type="Map">{arrow}</Option>{fill}</layer>
+      </symbol></symbols></renderer-v2></qgis>"#
+    )
+}
+
+/// A simple fill of colour `color`, outlined in `outline` `width` mm wide (`style`), in a fill
+/// symbol of opacity `alpha`.
+fn arrow_fill(alpha: &str, color: &str, outline: &str, width: &str, style: &str) -> String {
+    format!(
+        r#"<symbol type="fill" name="@0@0" alpha="{alpha}"><layer class="SimpleFill" enabled="1" pass="0"><Option type="Map">
+          <Option name="color" type="QString" value="{color}"/><Option name="style" type="QString" value="solid"/>
+          <Option name="outline_color" type="QString" value="{outline}"/><Option name="outline_style" type="QString" value="{style}"/>
+          <Option name="outline_width" type="QString" value="{width}"/><Option name="outline_width_unit" type="QString" value="MM"/>
+        </Option></layer></symbol>"#
+    )
+}
+
+#[test]
+fn arrow_lines_carry_over_as_arrows() {
+    use crate::symbology::{ArrowHalf, ArrowHeads, LineArrow};
+    let mm = 96.0 / 25.4;
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let read = |qml: &str| {
+        let mut report = Report::default();
+        let strokes = read_style(qml, "Flows", &mut report).unwrap().line_strokes.unwrap_or_default();
+        (strokes, report)
+    };
+    let said = |report: &Report, kind: NoteKind, part: &str| report.notes.iter().any(|n| n.kind == kind && n.text.contains(part));
+    // As QGIS 4.4.0 saves its case B with an offset: heads at both ends, the left half, straight,
+    // one arrow per part, every size in its own unit.
+    let settings = r#"<Option name="arrow_start_width" type="QString" value="1"/><Option name="arrow_start_width_unit" type="QString" value="MM"/>
+        <Option name="arrow_type" type="QString" value="1"/><Option name="arrow_width" type="QString" value="2"/>
+        <Option name="arrow_width_unit" type="QString" value="MM"/><Option name="head_length" type="QString" value="3"/>
+        <Option name="head_length_unit" type="QString" value="MM"/><Option name="head_thickness" type="QString" value="12"/>
+        <Option name="head_thickness_unit" type="QString" value="Point"/><Option name="head_type" type="QString" value="2"/>
+        <Option name="is_curved" type="QString" value="0"/><Option name="is_repeated" type="QString" value="0"/>
+        <Option name="offset" type="QString" value="-1.5"/><Option name="offset_unit" type="QString" value="MM"/>
+        <Option name="ring_filter" type="QString" value="0"/>"#;
+    let (strokes, report) =
+        read(&arrow_qml("1", settings, &arrow_fill("1", "21,101,192,255,rgb:0.08,0.4,0.75,1", "0,0,0,255", "0.2", "solid")));
+    assert_eq!(strokes.len(), 1, "{strokes:?}");
+    let (s, a) = (strokes[0], strokes[0].arrow.unwrap());
+    assert_eq!((a.heads, a.half, a.curved, a.per_segment), (ArrowHeads::Both, ArrowHalf::Left, false, false));
+    assert!(near(a.start_width, mm) && near(a.end_width, 2.0 * mm) && near(a.head_length, 3.0 * mm), "{a:?}");
+    // 12 points: QGIS's points are 1/72 inch.
+    assert!(near(a.head_thickness, 12.0 * 96.0 / 72.0), "{a:?}");
+    assert_eq!((s.color, a.outline), (Some(Rgba::rgb(21, 101, 192)), Some(Rgba::rgb(0, 0, 0))));
+    assert!(near(s.width.unwrap(), 0.2 * mm) && near(s.offset, -1.5 * mm), "{s:?}");
+    assert!(s.markers.is_none() && s.dash.is_none());
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // Settings QGIS leaves out take a new QGIS arrow's; the line's and its fill's opacity fade
+    // both colours; an outline that isn't drawn is none.
+    let (strokes, report) = read(&arrow_qml("0.5", "", &arrow_fill("0.5", "255,0,0,255", "0,0,255,255", "0.3", "no")));
+    let (s, a) = (strokes[0], strokes[0].arrow.unwrap());
+    assert_eq!(a, LineArrow::default());
+    assert_eq!((s.color, s.offset), (Some(Rgba::new(255, 0, 0, 64)), 0.0));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let (strokes, _) = read(&arrow_qml("0.5", "", &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(strokes[0].arrow.unwrap().outline, Some(Rgba::new(0, 0, 255, 128)));
+
+    // A hairline outline (no width) is a point wide; sizes past RustGIS's are its largest: said.
+    let big =
+        r#"<Option name="head_length" value="50"/><Option name="head_length_unit" value="MM"/><Option name="arrow_width" value="-1"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", big, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid")));
+    let (s, a) = (strokes[0], strokes[0].arrow.unwrap());
+    assert_eq!((s.width, a.outline), (Some(1.0), Some(Rgba::rgb(0, 0, 255))));
+    assert_eq!((a.head_length, a.end_width), (crate::symbology::MAX_ARROW_SIZE, 0.0));
+    assert!(said(&report, NoteKind::Approximated, "hairline outlines of arrow lines"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
+    // Each with its loss code, so `--strict`, Python and MCP see it.
+    assert!(report.notes.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)), "{:?}", report.notes);
+    // A negative length alone is said too, as is one too large to turn into points.
+    let odd = r#"<Option name="arrow_width" value="-1"/><Option name="head_length" value="1e308"/><Option name="head_type" value="7"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", odd, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    let a = strokes[0].arrow.unwrap();
+    assert_eq!((a.end_width, a.head_length, a.heads), (0.0, crate::symbology::MAX_ARROW_SIZE, ArrowHeads::End));
+    assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "heads of a kind RustGIS doesn't read (7)"), "{:?}", report.notes);
+    // A long unread value is quoted in part.
+    let long = format!(r#"<Option name="arrow_type" value="{}"/>"#, "x".repeat(500));
+    let (_, report) = read(&arrow_qml("1", &long, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert!(said(&report, NoteKind::Approximated, &format!("({}…), drawn whole", "x".repeat(16))), "{:?}", report.notes);
+    // As are curve and repeat settings that don't read: taken as on, QGIS's default.
+    let (strokes, report) = read(&arrow_qml(
+        "1",
+        r#"<Option name="is_curved" value="abc"/><Option name="is_repeated" value="true"/>"#,
+        &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid"),
+    ));
+    let a = strokes[0].arrow.unwrap();
+    assert!(a.curved && a.per_segment, "{a:?}");
+    assert!(said(&report, NoteKind::Approximated, "curve or repeat settings RustGIS doesn't read (abc)"), "{:?}", report.notes);
+    assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+    // An outline wider, or an offset further, than any stroke goes is drawn at that limit, as it
+    // would read back from a saved project: said.
+    let far = r#"<Option name="offset" value="-80"/><Option name="offset_unit" value="MM"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid")));
+    assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
+    assert!(said(&report, NoteKind::Approximated, "outlines wider than 50 points, drawn 50 wide"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "offsets past 100 points, drawn 100 points to their side"), "{:?}", report.notes);
+    // An offset too large to turn into points is past the limit, not none; an outline width too
+    // large to turn isn't used (here, a hairline), said.
+    let huge = r#"<Option name="offset" value="-1e308"/><Option name="offset_unit" value="MM"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", huge, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e308", "solid")));
+    assert_eq!((strokes[0].width, strokes[0].offset), (Some(1.0), -crate::symbology::MAX_STROKE_OFFSET));
+    assert!(
+        said(&report, NoteKind::Approximated, "outline widths too large or not a number")
+            && said(&report, NoteKind::Approximated, "offsets past"),
+        "{:?}",
+        report.notes
+    );
+    // So is one too large for a float either way, one not a number (`NaN`, `abc`), a simple line's in the fill
+    // symbol, or a transparent layer's below a shown hairline (which stays a hairline).
+    let infinite = arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e400", "solid");
+    let below = arrow_fill("1", "255,0,0,255", "0,0,255,255", "-1e400", "solid");
+    let nan = arrow_fill("1", "255,0,0,255", "0,0,255,255", "NaN", "solid");
+    let text = arrow_fill("1", "255,0,0,255", "0,0,255,255", "abc", "solid");
+    let line = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleLine\" enabled=\"1\"><Option type=\"Map\"><Option name=\"line_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    let hidden = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleFill\" enabled=\"1\"><Option type=\"Map\"><Option name=\"outline_color\" value=\"0,0,0,0\"/><Option name=\"outline_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    for fill in [&infinite, &below, &nan, &text, &line, &hidden] {
+        let (strokes, report) = read(&arrow_qml("1", "", fill));
+        assert!(strokes[0].width.is_some_and(|w| w < 1.2), "{strokes:?}");
+        assert!(said(&report, NoteKind::Approximated, "outline widths too large or not a number"), "{:?}", report.notes);
+    }
+    assert_eq!(read(&arrow_qml("1", "", &hidden)).0[0].width, Some(1.0));
+    // An offset that isn't a number is none, said.
+    let (strokes, report) =
+        read(&arrow_qml("1", r#"<Option name="offset" value="abc"/>"#, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(strokes[0].offset, 0.0);
+    assert!(said(&report, NoteKind::Approximated, "offsets that don't read as a number"), "{:?}", report.notes);
+    // As is one too large for a float, which reads as infinite.
+    let past = r#"<Option name="offset" value="-1e400"/><Option name="head_length" value="1e400"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", past, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(
+        (strokes[0].offset, strokes[0].arrow.unwrap().head_length),
+        (-crate::symbology::MAX_STROKE_OFFSET, crate::symbology::MAX_ARROW_SIZE)
+    );
+    assert!(
+        said(&report, NoteKind::Approximated, "offsets past") && !said(&report, NoteKind::Approximated, "don't read"),
+        "{:?}",
+        report.notes
+    );
+    // A shown outline of no width is a hairline, whatever width a layer whose outline is off has.
+    let two = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleFill\" enabled=\"1\"><Option type=\"Map\"><Option name=\"outline_style\" value=\"no\"/><Option name=\"outline_width\" value=\"0.26\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    let (strokes, report) = read(&arrow_qml("1", "", &two));
+    assert_eq!(strokes[0].width, Some(1.0));
+    assert!(said(&report, NoteKind::Approximated, "filled with a pattern or several layers"), "{:?}", report.notes);
+    assert!(
+        said(&report, NoteKind::Approximated, "hairline") && !said(&report, NoteKind::Approximated, "outlines wider"),
+        "{:?}",
+        report.notes
+    );
+    // Only the limit passed is said: the offset alone, the outline alone.
+    let (_, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert!(!said(&report, NoteKind::Approximated, "outlines wider than"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "offsets past"), "{:?}", report.notes);
+    let (_, report) = read(&arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid")));
+    assert!(
+        said(&report, NoteKind::Approximated, "outlines wider than") && !said(&report, NoteKind::Approximated, "offsets past"),
+        "{:?}",
+        report.notes
+    );
+    // A length that isn't a number takes a new QGIS arrow's, said.
+    let (strokes, report) = read(&arrow_qml(
+        "1",
+        r#"<Option name="head_length" value="abc"/>"#,
+        &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid"),
+    ));
+    assert_eq!(strokes[0].arrow.unwrap().head_length, LineArrow::default().head_length);
+    assert!(said(&report, NoteKind::Approximated, "don't read as a number"), "{:?}", report.notes);
+    assert!(!said(&report, NoteKind::Approximated, "widths and heads outside"), "{:?}", report.notes);
+
+    // An arrow line as a line pattern fill's line: a hatch as wide as its body, said.
+    let fill = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="LinePatternFill" enabled="1"><Option type="Map"><Option name="distance" value="5"/></Option>
+          <symbol type="line" name="@0@0" alpha="1"><layer class="ArrowLine" enabled="1"><Option type="Map"><Option name="arrow_width" value="2"/></Option>{}</layer></symbol>
+        </layer></symbol></symbols></renderer-v2></qgis>"#,
+        arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "no")
+    );
+    let mut report = Report::default();
+    let fills = read_style(&fill, "Areas", &mut report).unwrap().fill_layers.unwrap_or_default();
+    let hatch = fills.iter().find_map(|f| match f.pattern {
+        crate::fills::FillPattern::Hatch { width, .. } => Some((f.color, width)),
+        _ => None,
+    });
+    let (color, width) = hatch.unwrap_or_else(|| panic!("{fills:?}"));
+    assert_eq!(color, Some(Rgba::rgb(255, 0, 0)));
+    assert!(near(width, 2.0 * mm), "{width}");
+    assert!(said(&report, NoteKind::Approximated, "arrow lines in line pattern fills"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "without heads or outline"), "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("without heads") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
+        "{:?}",
+        report.notes
+    );
+    // A body wider than a hatch goes: the widest hatch, as the note says.
+    let wide = fill.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
+    let fills = read_style(&wide, "Areas", &mut Report::default()).unwrap().fill_layers.unwrap_or_default();
+    assert!(
+        fills.iter().any(|f| matches!(f.pattern, crate::fills::FillPattern::Hatch { width, .. } if width == crate::fills::MAX_HATCH_WIDTH)),
+        "{fills:?}"
+    );
+
+    // A pattern fill is filled in its colour; an arrow line without its fill symbol is left out.
+    let hatched = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")
+        .replace(r#"<Option name="style" type="QString" value="solid"/>"#, r#"<Option name="style" type="QString" value="b_diagonal"/>"#);
+    let (strokes, report) = read(&arrow_qml("1", "", &hatched));
+    assert!(strokes[0].arrow.is_some());
+    assert!(said(&report, NoteKind::Approximated, "arrow lines filled with a pattern"), "{:?}", report.notes);
+    let (strokes, report) = read(&arrow_qml("1", "", ""));
+    assert!(strokes.is_empty(), "{strokes:?}");
+    assert!(said(&report, NoteKind::Skipped, "arrow lines without their fill symbol"), "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)), "{:?}", report.notes);
+}
+
+/// Symbols inside symbols, nested past any real file (arrow lines in line pattern fills, or fill
+/// symbols in line pattern fills), are read to a depth and left out past it, said, so the reading
+/// stays well within a thread's stack.
+#[test]
+fn symbols_nested_past_a_depth_are_left_out_not_overflowing() {
+    for (open, close) in [
+        (
+            r#"<layer class="LinePatternFill" enabled="1"><symbol type="line" name="l" alpha="1"><layer class="ArrowLine" enabled="1"><symbol type="fill" name="f" alpha="1">"#,
+            "</symbol></layer></symbol></layer>",
+        ),
+        (r#"<layer class="LinePatternFill" enabled="1"><symbol type="fill" name="f" alpha="1">"#, "</symbol></layer>"),
+    ] {
+        // Under the 256 elements a document may nest at all.
+        let deep = 200 / open.matches('<').count();
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+            open.repeat(deep),
+            close.repeat(deep)
+        );
+        let mut report = Report::default();
+        let read = read_style(&qml, "Deep", &mut report);
+        assert!(read.is_ok(), "{:?}", read.err());
+        assert!(
+            report.notes.iter().any(|n| n.text.contains("symbols nested deeper than 64 elements")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+            "{:?}",
+            report.notes
+        );
+    }
 }
 
 #[test]
@@ -2172,13 +2581,6 @@ fn svg_markers_draw_their_file_read_once_from_the_style_folder() {
 
 #[test]
 fn svg_markers_rustgis_cant_draw_are_circles_in_their_colour_and_say_why() {
-    let circle = |file: &str, dir: &str, read: &mut super::ReadImage| {
-        let mut report = Report::default();
-        let s = super::read_style(&marker_qml("1", &svg_marker(file, "")), "Pins", dir, read, &mut report).unwrap();
-        let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
-        assert_eq!((sym.marker, sym.fill), (Marker::Circle, Rgba::rgb(30, 150, 60)), "{file}");
-        report.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>()
-    };
     let unopened = |_: &str, _: Option<&SvgColours>| Err((super::IMAGE_UNOPENED, false));
     for (file, dir, note) in [
         ("", "/styles", "SVG markers with no image, drawn as circles"),
@@ -2202,13 +2604,25 @@ fn svg_markers_rustgis_cant_draw_are_circles_in_their_colour_and_say_why() {
         ("arrows/Arrow_01.svg", "/styles", SVG_LIBRARY),
         ("/gone/a.svg", "/styles", "SVG markers whose image file doesn't open, drawn as circles"),
     ] {
-        assert_eq!(circle(file, dir, &mut { unopened }), [note], "{file}");
+        let mut report = Report::default();
+        let s = super::read_style(&marker_qml("1", &svg_marker(file, "")), "Pins", dir, &mut { unopened }, &mut report).unwrap();
+        let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+        assert_eq!((sym.marker, sym.fill), (Marker::Circle, Rgba::rgb(30, 150, 60)), "{file}");
+        assert_eq!(report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), [note], "{file}");
+        assert_eq!(report.notes[0].loss, (!file.is_empty()).then_some(rustgis_data::loss::LossCode::DroppedMarkerPicture), "{file}");
     }
     // What the check refuses is said in its words.
     let refused = |_: &str, _: Option<&SvgColours>| Err(("whose image has more pixels than 2048 × 2048", false));
+    let mut report = Report::default();
+    let s = super::read_style(&marker_qml("1", &svg_marker("a.svg", "")), "Pins", "/styles", &mut { refused }, &mut report).unwrap();
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!((sym.marker, sym.fill), (Marker::Circle, Rgba::rgb(30, 150, 60)));
     assert_eq!(
-        circle("a.svg", "/styles", &mut { refused }),
-        ["SVG markers whose image has more pixels than 2048 × 2048, drawn as circles"]
+        report.notes.iter().map(|n| (n.text.as_str(), n.loss)).collect::<Vec<_>>(),
+        [(
+            "SVG markers whose image has more pixels than 2048 × 2048, drawn as circles",
+            Some(rustgis_data::loss::LossCode::DroppedMarkerPicture)
+        )]
     );
 }
 
@@ -2508,6 +2922,7 @@ fn raster_image_markers_read_a_file_address_as_the_file_it_names() {
         report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
         ["raster image markers whose image is a relative file name with `://` in it, which RustGIS doesn't read, drawn as circles"]
     );
+    assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedMarkerPicture));
     // A relative name that starts with a separator isn't joined to a project at a drive's root into a share
     // (`.//host/share` from `/` is `//host/share`), though a project that is itself on a share reads its own.
     for (file, dir, refused) in [
@@ -2529,6 +2944,7 @@ fn raster_image_markers_read_a_file_address_as_the_file_it_names() {
                 ["raster image markers whose image is on a network share, which RustGIS doesn't open, drawn as circles"],
                 "{file} from {dir}"
             );
+            assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedMarkerPicture));
         } else {
             assert_eq!(sym.marker, Marker::Picture(crate::symbology::Picture::new("QUJD")), "{file} from {dir}");
             assert_eq!(asked.borrow().len(), 1, "{file} from {dir}");
@@ -2592,6 +3008,7 @@ fn a_raster_image_from_an_expression_is_noted_as_one_not_as_no_image() {
     let notes: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
     assert!(notes.contains(&from), "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("no image")), "{notes:?}");
+    assert!(report.notes.iter().all(|n| n.text != from || n.loss.is_none()), "{:?}", report.notes);
     // Along a line, the same.
     let line = format!(
         r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol"><symbols><symbol type="line" name="0" alpha="1">
@@ -2614,6 +3031,17 @@ fn a_raster_image_from_an_expression_is_noted_as_one_not_as_no_image() {
     let mut report = Report::default();
     super::read_style(&marker_qml("1", &raster_marker("", "")), "Pins", "", &mut read, &mut report).unwrap();
     assert_eq!(report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["raster image markers with no image, drawn as circles"]);
+    assert_eq!(report.notes[0].loss, None);
+
+    // An empty embedded value names no image either. Its words come from the reader, but its
+    // value, not those words, keeps the note plain.
+    let mut report = Report::default();
+    let mut empty = |_: &str, _: Option<&SvgColours>| Err(("with no image", false));
+    super::read_style(&marker_qml("1", &raster_marker("base64:", "")), "Pins", "", &mut empty, &mut report).unwrap();
+    assert_eq!(
+        report.notes.iter().map(|n| (n.text.as_str(), n.loss)).collect::<Vec<_>>(),
+        [("raster image markers with no image, drawn as circles", None)]
+    );
 }
 
 #[test]
@@ -2668,6 +3096,7 @@ fn raster_image_markers_that_cant_be_drawn_are_circles_saying_why() {
         let Some(Renderer::Single(sym)) = &s.renderer else { panic!() };
         assert_eq!(sym.marker, Marker::Circle, "{file}");
         assert_eq!(report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), [note], "{file}");
+        assert_eq!(report.notes[0].loss, (!file.is_empty()).then_some(rustgis_data::loss::LossCode::DroppedMarkerPicture), "{file}");
     }
     assert_eq!(asked, ["/data/gone.png"], "neither a web address, a network share nor a relative path without a folder is looked for");
 
@@ -2692,6 +3121,73 @@ fn raster_image_markers_that_cant_be_drawn_are_circles_saying_why() {
     let mut report = Report::default();
     super::read_style(&qml, "Pins", "", &mut read, &mut report).unwrap();
     assert_eq!((asked, report.notes.len()), (1, 0), "{:?}", report.notes);
+}
+
+/// The picture past the number one import reads is a circle under the same coded loss as every
+/// other unread named marker picture. A caller-specific refusal keeps its narrower code.
+#[test]
+fn unread_named_marker_pictures_have_their_loss_code_past_the_import_limit_too() {
+    let mut symbols = String::new();
+    for i in 0..crate::symbology::MAX_PICTURES {
+        symbols.push_str(&format!(
+            r#"<symbol type="marker" name="unused-{i}" alpha="1">{}</symbol>"#,
+            raster_marker(&format!("/data/picture-{i}.png"), "")
+        ));
+    }
+    symbols.push_str(&format!(
+        r#"<symbol type="marker" name="shown" alpha="1">{}</symbol>"#,
+        raster_marker("/data/picture-past-the-limit.png", "")
+    ));
+    let qml = format!(
+        r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind"><categories><category value="shown" symbol="shown" render="true"/></categories><symbols>{symbols}</symbols></renderer-v2></qgis>"#
+    );
+    let mut read = |_: &str, _: Option<&SvgColours>| Ok(("QUJD".to_string(), 1.0, false));
+    let mut report = Report::default();
+    let style = super::read_style(&qml, "Pins", "/styles", &mut read, &mut report).unwrap();
+    let Some(Renderer::Unique { classes, .. }) = style.renderer else { panic!("a categorized renderer") };
+    assert_eq!(classes.len(), 1);
+    assert_eq!(classes[0].1.marker, Marker::Circle);
+    assert_eq!(
+        report.notes.iter().map(|n| (n.text.as_str(), n.count, n.loss)).collect::<Vec<_>>(),
+        [(
+            "raster image markers past the images an import reads, drawn as circles",
+            1,
+            Some(rustgis_data::loss::LossCode::DroppedMarkerPicture)
+        )]
+    );
+
+    // One SVG in red, read before the limit, is still drawn where it is named in another spelling
+    // after a layer past the limit named that spelling in other colours.
+    let pin = |file: &str, outline: &str| svg_marker(file, &format!(r#"<Option name="outline_color" value="{outline}"/>"#));
+    let mut symbols = format!(r#"<symbol type="marker" name="first" alpha="1">{}</symbol>"#, pin("./pin.svg", "200,0,0,255"));
+    for i in 1..crate::symbology::MAX_PICTURES {
+        symbols.push_str(&format!(
+            r#"<symbol type="marker" name="unused-{i}" alpha="1">{}</symbol>"#,
+            raster_marker(&format!("/data/picture-{i}.png"), "")
+        ));
+    }
+    for (name, outline) in [("blue", "0,0,200,255"), ("red", "200,0,0,255")] {
+        symbols.push_str(&format!(r#"<symbol type="marker" name="{name}" alpha="1">{}</symbol>"#, pin("pin.svg", outline)));
+    }
+    let qml = format!(
+        r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind"><categories><category value="blue" symbol="blue" render="true"/><category value="red" symbol="red" render="true"/></categories><symbols>{symbols}</symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    // One picture for all: what is kept counts for the whole run of these tests.
+    let mut read = |_: &str, colours: Option<&SvgColours>| Ok(("QUJD".to_string(), 1.0, colours.is_some()));
+    let style = super::read_style(&qml, "Pins", "/styles", &mut read, &mut report).unwrap();
+    let Some(Renderer::Unique { classes, .. }) = style.renderer else { panic!("a categorized renderer") };
+    assert_eq!(classes[0].1.marker, Marker::Circle, "blue is past the limit");
+    assert!(matches!(classes[1].1.marker, Marker::Picture(_)), "red was read before it");
+
+    let mut not_listed = |_: &str, _: Option<&SvgColours>| Err((super::IMAGE_NOT_LISTED, false));
+    let mut report = Report::default();
+    let style =
+        super::read_style(&marker_qml("1", &raster_marker("/data/picture.png", "")), "Pins", "/styles", &mut not_listed, &mut report)
+            .unwrap();
+    let Some(Renderer::Single(symbol)) = style.renderer else { panic!("a single symbol") };
+    assert_eq!(symbol.marker, Marker::Circle);
+    assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedStylePicture));
 }
 
 /// Gradient and shapeburst fills carry over: their two colours (or their ramp's, with its stops,
@@ -2831,6 +3327,19 @@ fn label_expressions_and_data_defined_label_settings_carry_over() {
         read(&qml("MM", &[dd("Size", "2 + 1"), dd("Rotation", "&quot;deg&quot;"), dd("Show", "1"), dd("Family", "'Arial'")].concat()));
     assert_eq!((c.by.size.as_deref(), c.by.angle.as_deref()), (Some("(2 + 1) * 2.834646"), Some(r#"-("deg")"#)));
     assert!(report.notes.iter().any(|n| n.text.contains("data-defined label settings (Family, Show)")), "{:?}", report.notes);
+    // A size through an assistant scales as QGIS's; a curve drawn by hand in it is said, a straight one not.
+    for (y, bent) in [("0,0.2,1", true), ("0,0.5,1", false)] {
+        let assisted = format!(
+            r#"<Option name="Size" type="Map"><Option name="active" type="bool" value="true"/><Option name="field" value="v"/><Option name="type" type="int" value="2"/>
+            <Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="exponent" value="2"/><Option name="minValue" value="0"/><Option name="maxValue" value="10"/>
+            <Option name="minOutput" value="5"/><Option name="maxOutput" value="20"/><Option name="nullOutput" value="7"/>
+            <Option name="curve" type="Map"><Option name="x" value="0,0.5,1"/><Option name="y" value="{y}"/></Option></Option><Option name="t" type="int" value="0"/></Option></Option>"#
+        );
+        let (c, report) = read(&qml("Point", &assisted));
+        assert_eq!(c.by.size.as_deref(), Some(r#"CASE WHEN ("v") IS NULL THEN 7 ELSE scale_exp("v", 0, 10, 5, 20, 2) END"#));
+        let curves: Vec<_> = report.notes.iter().filter(|n| n.text.contains("curves drawn by hand")).map(|n| n.loss).collect();
+        assert_eq!(curves, if bent { vec![Some(rustgis_data::loss::LossCode::ApproximatedQgisImport)] } else { vec![] });
+    }
     // Past twelve names, how many more.
     let many: String = (1..=14).map(|i| dd(&format!("Unknown{i:02}"), "1")).collect();
     let (_, report) = read(&qml("Point", &many));
@@ -2889,19 +3398,6 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     assert!((sym.size - 2.0 * 96.0 / 25.4).abs() < 1e-3 && sym.fill == Rgba::rgb(255, 0, 0), "{sym:?}");
 
     // A line's colour and width; an outline width in points; what isn't drawn by expression is noted.
-    let dd = |props: &[(&str, &str)]| {
-        let one = |(name, expr): &(&str, &str)| {
-            format!(
-                r#"<Option type="Map" name="{name}"><Option value="true" type="bool" name="active"/><Option value="{expr}" type="QString" name="expression"/>
-                <Option value="3" type="int" name="type"/></Option>"#
-            )
-        };
-        format!(
-            r#"<data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties">{}</Option>
-            <Option value="collection" type="QString" name="type"/></Option></data_defined_properties>"#,
-            props.iter().map(one).collect::<String>()
-        )
-    };
     let line = format!(
         r#"<qgis version="3.40.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="line" name="0" alpha="1">
         <layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_width" value="0.5"/><Option name="line_width_unit" value="Point"/></Option>{}</layer>
@@ -2924,6 +3420,62 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     let s = read_style(&doubled, "roads", &mut report).unwrap();
     assert!(s.symbol_by.is_none_or(|b| b.stroke.is_none() && b.stroke_width.is_none()));
     assert!(report.notes.iter().any(|n| n.text.contains("line of several strokes")), "{:?}", report.notes);
+    // So is a lone arrow line's (its colour and outline are its fill symbol's), with its own code.
+    let arrow = line.replace(r#"<layer class="SimpleLine" enabled="1">"#, r#"<layer class="ArrowLine" enabled="1">"#).replace(
+        "</layer>\n        </symbol>",
+        &format!("{}</layer>\n        </symbol>", arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid")),
+    );
+    let mut report = Report::default();
+    let s = read_style(&arrow, "roads", &mut report).unwrap();
+    // Beside another stroke too: the colour may be the arrow's.
+    let beside = arrow.replace(
+        r#"<layer class="ArrowLine" enabled="1">"#,
+        r#"<layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_color" value="0,0,255,255"/></Option></layer><layer class="ArrowLine" enabled="1">"#,
+    );
+    let mut two = Report::default();
+    let mixed = read_style(&beside, "roads", &mut two).unwrap();
+    assert!(mixed.line_strokes.is_some_and(|l| l.len() == 2 && l[1].arrow.is_some()));
+    assert!(
+        two.notes.iter().any(|n| n.text == "data-defined colours and widths of lines with arrow lines"
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        two.notes
+    );
+    // QGIS 2's `dd_properties`, on an arrow line or on its fill symbol's layer: coded as an arrow's.
+    let legacy = r#"<dd_properties><Option type="Map"><Option name="active" value="true"/></Option></dd_properties>"#;
+    for qml in [
+        arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid"))
+            .replace("</Option><symbol", &format!("</Option>{legacy}<symbol")),
+        arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid"))
+            .replace("</Option></layer></symbol>", &format!("</Option>{legacy}</layer></symbol>")),
+    ] {
+        let mut old = Report::default();
+        read_style(&qml, "roads", &mut old).unwrap();
+        assert!(
+            old.notes.iter().any(|n| n.text.starts_with("data-defined settings of arrow lines")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+            "{qml}: {:?}",
+            old.notes
+        );
+        assert!(!old.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", old.notes);
+    }
+    // (And its own settings by expression, such as its width: left out, coded as an arrow's.)
+    let widths = arrow.replace("outlineWidth", "arrowWidth");
+    let mut wide = Report::default();
+    read_style(&widths, "roads", &mut wide).unwrap();
+    assert!(
+        wide.notes.iter().any(|n| n.text.starts_with("data-defined settings of arrow lines")
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        wide.notes
+    );
+    assert!(s.line_strokes.is_some_and(|l| l.len() == 1 && l[0].arrow.is_some()));
+    assert!(
+        report.notes.iter().any(|n| n.text == "data-defined colours and widths of lines with arrow lines"
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        report.notes
+    );
     // Classes: one sized by expression, one not; left out (applied to every feature, they would
     // change the other's), said. A see-through symbol's expression colour is drawn opaque, said.
     let marker = |name: &str, props: &str| {
@@ -2943,6 +3495,12 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     assert!(s.symbol_by.is_none_or(|b| b.is_empty()));
     let said = |t: &str| report.notes.iter().any(|n| n.text.contains(t));
     assert!(said("differ between its classes") && said("see-through symbol"), "{:?}", report.notes);
+    // Only what differs is left out: a size both have stays, a colour one has goes.
+    let size = marker("1", &dd(&[("size", "&quot;v&quot;")]));
+    let mut report = Report::default();
+    let by = read_style(&classes.replace(&marker("1", ""), &size), "points", &mut report).unwrap().symbol_by.unwrap();
+    assert_eq!((by.size.as_deref(), by.fill), (Some(r#"("v") * 3.779528"#), None));
+    assert!(report.notes.iter().any(|n| n.text.contains("differ between its classes")), "{:?}", report.notes);
     // Both classes alike: theirs. With a class switched off besides, which they would paint: left
     // out, said.
     let same = dd(&[("size", "&quot;v&quot;")]);
@@ -2981,13 +3539,16 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     let mut report = Report::default();
     let s = read_style(&places, "places", &mut report).unwrap();
     let by = s.symbol_by.unwrap();
-    // Turned into the largest layer's (the symbol's) size: 2.4 / 0.5 times the dot's.
-    assert_eq!(by.size.as_deref(), Some("((0.208333*(scale_linear(pop_max, 7026, 35676000, 8, 18))) * 3.779528) * 4.8"));
+    // The dot's is the share of the largest layer's (the symbol's) size it is: that one's.
+    assert_eq!(by.size.as_deref(), Some("(scale_linear(pop_max, 7026, 35676000, 8, 18)) * 3.779528"));
     assert!(by.stroke.is_none(), "{by:?}");
     assert_eq!(s.line_strokes.map(|m| m.len()), Some(2));
     let said = |t: &str| report.notes.iter().any(|n| n.text.contains(t));
     // Both layers sized by expression scale together as QGIS scales them: nothing to say of that.
     assert!(!said("scaled with its size") && said("colours and outline widths of a marker drawn as marks"), "{:?}", report.notes);
+    // Any other factor is the dot's own: turned into the largest layer's size, 2.4 / 0.5 times it.
+    let s = read_style(&places.replace("0.208333*", "0.5*"), "places", &mut Report::default()).unwrap();
+    assert_eq!(s.symbol_by.unwrap().size.as_deref(), Some("((0.5*(scale_linear(pop_max, 7026, 35676000, 8, 18))) * 3.779528) * 4.8"));
     // A layer of a fixed size scales with the rest: said.
     let fixed = places.replace(&dd(&[("size", "0.208333*(scale_linear(pop_max, 7026, 35676000, 8, 18))")]), "");
     let mut report = Report::default();
@@ -3000,6 +3561,267 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     let s = read_style(&dashed, "roads", &mut report).unwrap();
     assert!(s.symbol_by.unwrap().stroke.is_none());
     assert!(report.notes.iter().any(|n| n.text.contains("data-defined")), "{:?}", report.notes);
+}
+
+/// A symbol layer's settings by expression (each its name and expression), as QGIS writes them.
+fn dd(props: &[(&str, &str)]) -> String {
+    let one = |(name, expr): &(&str, &str)| {
+        format!(
+            r#"<Option type="Map" name="{name}"><Option value="true" type="bool" name="active"/><Option value="{expr}" type="QString" name="expression"/>
+            <Option value="3" type="int" name="type"/></Option>"#
+        )
+    };
+    format!(
+        r#"<data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties">{}</Option>
+        <Option value="collection" type="QString" name="type"/></Option></data_defined_properties>"#,
+        props.iter().map(one).collect::<String>()
+    )
+}
+
+/// A symbol of several layers sized as a whole, as QGIS 4.4.0 writes one: the largest layer by the
+/// size assistant, the others and their offsets by their share of it.
+#[test]
+fn a_marker_sized_as_a_whole_reads_as_sizes_by_the_field() {
+    let layer_of = |name: &str, size: &str, offset: &str, properties: &str| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="color" value="0,0,255,255"/><Option name="outline_color" value="255,0,0,255"/><Option name="outline_width" value="1"/><Option name="name" value="{name}"/><Option name="size" value="{size}"/><Option name="size_unit" value="MM"/><Option name="offset" value="{offset}"/><Option name="offset_unit" value="MM"/><Option name="cap_style" value="flat"/></Option>{properties}</layer>"#
+        )
+    };
+    let assistant = r#"<data_defined_properties><Option type="Map"><Option name="properties" type="Map"><Option name="size" type="Map"><Option name="active" type="bool" value="true"/><Option name="field" type="QString" value="v"/><Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="exponent" type="double" value="0.5"/><Option name="maxSize" type="double" value="9"/><Option name="maxValue" type="double" value="1234567.5"/><Option name="minSize" type="double" value="1"/><Option name="minValue" type="double" value="0"/><Option name="nullSize" type="double" value="4"/><Option name="scaleType" type="int" value="1"/></Option><Option name="t" type="int" value="1"/></Option><Option name="type" type="int" value="2"/></Option></Option></Option></data_defined_properties>"#;
+    let whole = "coalesce(scale_polynomial(&quot;v&quot;, 0, 1.23457e+06, 1, 9, 0.5), 4)";
+    let square =
+        dd(&[("offset", &format!("tostring(0.25*({whole}))|| ',' || tostring(-0.125*({whole}))")), ("size", &format!("0.5*({whole})"))]);
+    let line = dd(&[("offset", &format!("'0'|| ',' || tostring(0.5*({whole}))")), ("size", &format!("0.75*({whole})"))]);
+    let style = |layers: &[String]| {
+        format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            layers.concat()
+        )
+    };
+    let circle = layer_of("circle", "4", "0,0", assistant);
+    let (square, line) = (layer_of("square", "2", "1,-0.5", &square), layer_of("line", "3", "0,2", &line));
+    // Whichever layer is on top.
+    for layers in [[circle.clone(), square.clone(), line.clone()], [square.clone(), line.clone(), circle.clone()]] {
+        let mut report = Report::default();
+        let s = read_style(&style(&layers), "points", &mut report).unwrap();
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        let Some(Renderer::Proportional { field, min_size, max_size, base, max, .. }) = &s.renderer else { panic!("{:?}", s.renderer) };
+        let mm = 96.0 / 25.4;
+        assert!(field == "v" && (max - 1234567.5).abs() < 5.0);
+        assert!((min_size - mm).abs() < 1e-3 && (max_size - 9.0 * mm).abs() < 1e-3 && (base.size - 4.0 * mm).abs() < 1e-3);
+        assert!(s.symbol_by.is_none_or(|b| b.is_empty()));
+        assert_eq!(s.line_strokes.map(|l| l.len()), Some(3));
+    }
+    // An offset that stays as it is while the size grows: scaled with it by RustGIS, said.
+    let mut report = Report::default();
+    let layers = [circle.clone(), layer_of("square", "2", "1,-0.5", &dd(&[("size", &format!("0.5*({whole})"))]))];
+    read_style(&style(&layers), "points", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.starts_with("the offsets of a marker's layers")), "{:?}", report.notes);
+    // One moved by something else is left out, said.
+    let mut report = Report::default();
+    read_style(&style(&[circle.clone(), square.replace("tostring(0.25*", "tostring(0.75*")]), "points", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", report.notes);
+    // A size expression whose coefficient doesn't match the layer's static share: offset isn't suppressed.
+    let mut report = Report::default();
+    let bad_share =
+        layer_of("square", "2", "1,0", &dd(&[("offset", "tostring(0.25*(&quot;v&quot;))|| ',' || '0'"), ("size", "0.75*(&quot;v&quot;)")]));
+    read_style(&style(&[circle, bad_share]), "points", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", report.notes);
+    assert!(report.notes.iter().any(|n| n.text.starts_with("the offsets of a marker's layers")), "{:?}", report.notes);
+    // Mixed angle properties: a layer with an expression angle stays rotating beside a field-rotated
+    // sibling, while a layer with no angle stays fixed.
+    let field_turn = layer_of("circle", "4", "0,0", &dd(&[("angle", "&quot;heading&quot;")]));
+    let expr_turn = layer_of("square", "2", "0,0", &dd(&[("angle", "&quot;heading&quot; + 90")]));
+    let fixed_mark = layer_of("triangle", "2", "0,0", "");
+    let s = read_style(&style(&[fixed_mark, field_turn, expr_turn]), "points", &mut Report::default()).unwrap();
+    let flags: Vec<bool> = s.line_strokes.unwrap().iter().map(|st| st.markers.unwrap().rotate).collect();
+    assert_eq!(flags, [false, true, true]);
+}
+
+/// A marker's layers scale together where QGIS sizes them alike, however their sizes are written;
+/// a layer sized by something else is said, and the marks aren't Proportional Symbols then.
+#[test]
+fn a_marker_layer_sized_on_its_own_is_said() {
+    let layer_of = |size: &str, unit: &str, properties: &str| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" value="circle"/><Option name="size" value="{size}"/><Option name="size_unit" value="{unit}"/></Option>{properties}</layer>"#
+        )
+    };
+    let sized = |size: &str, unit: &str, e: &str| layer_of(size, unit, &dd(&[("size", &e.replace('"', "&quot;"))]));
+    // An assistant over a field (`type` 2) or an expression (`type` 3).
+    let assistant = |size: &str, unit: &str, (from, to): (f64, f64), of: &str| {
+        let p = format!(
+            r#"<data_defined_properties><Option type="Map"><Option name="properties" type="Map"><Option name="size" type="Map"><Option name="active" value="true"/>{of}<Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="exponent" value="0.5"/><Option name="maxSize" value="{to}"/><Option name="maxValue" value="50"/><Option name="minSize" value="{from}"/><Option name="minValue" value="0"/><Option name="nullSize" value="{size}"/><Option name="scaleType" value="1"/></Option><Option name="t" value="1"/></Option></Option></Option></Option></data_defined_properties>"#
+        );
+        layer_of(size, unit, &p)
+    };
+    let field = r#"<Option name="field" value="v"/><Option name="type" value="2"/>"#;
+    let over = r#"<Option name="expression" value="max(&quot;v&quot;, 3)"/><Option name="type" value="3"/>"#;
+    let read = |layers: [String; 2]| {
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            layers.concat()
+        );
+        let mut report = Report::default();
+        let s = read_style(&qml, "points", &mut report).unwrap();
+        let said = report
+            .notes
+            .iter()
+            .filter(|n| {
+                n.text.starts_with("the layers of a marker sized by expression") && n.loss == Some(LossCode::ApproximatedQgisImport)
+            })
+            .count();
+        (said, report.notes.len(), matches!(s.renderer, Some(Renderer::Proportional { .. })))
+    };
+    let big = sized("4", "MM", "\"v\"");
+    let ranged = assistant("4", "MM", (1.0, 9.0), field);
+    let whole = "coalesce(scale_polynomial(\"v\", 0, 50, 1, 9, 0.5), 4)";
+    for (a, b, proportional) in [
+        (big.clone(), sized("2", "MM", "0.5*(\"v\")"), false),
+        // As people write it.
+        (big.clone(), sized("2", "MM", "0.5 * ( \"v\" )"), false),
+        (big.clone(), sized("2", "MM", "(\"v\")*0.5"), false),
+        (big.clone(), sized("2", "MM", "\"v\" * 0.5"), false),
+        // The same share in another unit, and through the factor RustGIS writes.
+        (big.clone(), sized("0.2", "MM", "0.05*(\"v\")"), false),
+        (big.clone(), sized("2", "Pixel", "0.5*(\"v\")"), false),
+        (sized("4", "MM", "(\"v\") * 0.5"), sized("2", "MM", "0.5*((\"v\") * 0.5)"), false),
+        (sized("9.6", "Pixel", "\"v\""), sized("7.2", "Point", "(\"v\") * 0.75"), false),
+        (ranged.clone(), sized("2", "MM", &format!("0.5*({whole})")), true),
+        (ranged.clone(), sized("2", "MM", &format!("0.5*(({whole}))")), true),
+        (big.clone(), sized("2", "MM", "(0.5*((\"v\")))"), false),
+        // One over an expression holding commas, which stays one.
+        (assistant("4", "MM", (1.0, 9.0), over), sized("2", "MM", &format!("0.5*({})", whole.replace("\"v\"", "max(\"v\", 3)"))), false),
+    ] {
+        for layers in [[a.clone(), b.clone()], [b, a]] {
+            assert_eq!(read(layers.clone()), (0, 0, proportional), "{layers:?}");
+        }
+    }
+    // Each by an assistant of its own: the top one's sizes, Proportional Symbols where it is the largest.
+    let own = assistant("2", "MM", (0.5, 4.5), field);
+    assert_eq!(read([own.clone(), ranged.clone()]), (0, 0, true));
+    assert_eq!(read([ranged.clone(), own]), (0, 0, false));
+    // A bare field reference in an expression assistant matches a field assistant over the same field.
+    let bare_expr = r#"<Option name="expression" value="v"/><Option name="type" value="3"/>"#;
+    assert_eq!(read([assistant("2", "MM", (0.5, 4.5), bare_expr), ranged.clone()]), (0, 0, true));
+    // When both layers have a hand-drawn curve, both ignored curves are counted; when only the
+    // lower layer is curved, the mismatch notice fires.
+    let bent = |size: &str, (from, to): (f64, f64)| {
+        let p = format!(
+            r#"<data_defined_properties><Option type="Map"><Option name="properties" type="Map"><Option name="size" type="Map"><Option name="active" value="true"/>{field}<Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="exponent" value="0.5"/><Option name="maxSize" value="{to}"/><Option name="maxValue" value="50"/><Option name="minSize" value="{from}"/><Option name="minValue" value="0"/><Option name="nullSize" value="{size}"/><Option name="scaleType" value="1"/><Option name="curve" type="Map"><Option name="x" value="0,0.5,1"/><Option name="y" value="0,0.2,1"/></Option></Option><Option name="t" value="1"/></Option></Option></Option></Option></data_defined_properties>"#
+        );
+        layer_of(size, "MM", &p)
+    };
+    let both_bent_qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        bent("2", (0.5, 4.5)),
+        bent("4", (1.0, 9.0)),
+    );
+    let mut bent_report = Report::default();
+    read_style(&both_bent_qml, "points", &mut bent_report).unwrap();
+    let curve_note =
+        bent_report.notes.iter().find(|n| n.text.contains("curves drawn by hand") && n.loss == Some(LossCode::ApproximatedQgisImport));
+    assert_eq!(curve_note.map(|n| n.count), Some(2), "{:?}", bent_report.notes);
+    assert_eq!(read([bent("2", (0.5, 4.5)), ranged.clone()]), (1, 1, false));
+    for (a, b) in [
+        (big.clone(), sized("2", "MM", "\"w\" * 2")),
+        // Both by the field itself, which QGIS draws at one size; and a share that isn't its own.
+        (big.clone(), sized("2", "MM", "\"v\"")),
+        (big.clone(), sized("2", "MM", "0.75*(\"v\")")),
+        // Not a number times one thing.
+        (big, sized("2", "MM", "0.5*(\"v\")+(\"w\")")),
+        (ranged.clone(), assistant("2", "MM", (1.0, 9.0), field)),
+        (ranged.clone(), sized("2", "MM", &format!("0.5*({})", whole.replace("\"v\"", "\"w\"")))),
+        (ranged.clone(), sized("2", "MM", "0.5*(\"v\")")),
+        (ranged, layer_of("2", "MM", "")),
+    ] {
+        for layers in [[a.clone(), b.clone()], [b, a]] {
+            let (said, _, proportional) = read(layers.clone());
+            assert_eq!((said, proportional), (1, false), "{layers:?}");
+        }
+    }
+    // A symbol-level size expression takes `by.size` before the layers are read, so per-layer
+    // sizes are not treated as scaling with it and emit the coded approximation notice.
+    let sym_qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1">{}{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        dd(&[("size", "&quot;w&quot;")]),
+        sized("2", "MM", "0.5*(\"v\")"),
+        sized("4", "MM", "\"v\""),
+    );
+    let mut report = Report::default();
+    let s = read_style(&sym_qml, "points", &mut report).unwrap();
+    assert_eq!(
+        report
+            .notes
+            .iter()
+            .filter(|n| n.text.starts_with("the layers of a marker sized by expression") && n.loss == Some(LossCode::ApproximatedQgisImport))
+            .count(),
+        1,
+        "{:?}",
+        report.notes
+    );
+    assert!(!matches!(s.renderer, Some(Renderer::Proportional { .. })));
+}
+
+/// QGIS's line marker is a hash mark, on points and along lines: in its outline's colour and width,
+/// square and round ends reaching half its width past its length.
+#[test]
+fn line_markers_read_as_hash_marks() {
+    let read = |settings: &str, along: bool| {
+        let marker = format!(
+            r#"<symbol type="marker" name="0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" value="line"/><Option name="color" value="0,0,255,255"/><Option name="outline_color" value="255,0,0,255"/><Option name="outline_width" value="2"/><Option name="outline_width_unit" value="Pixel"/><Option name="size" value="10"/><Option name="size_unit" value="Pixel"/>{settings}</Option></layer></symbol>"#
+        );
+        let symbol = if along {
+            format!(
+                r#"<symbol type="line" name="0" alpha="1"><layer class="MarkerLine" enabled="1">{}</layer></symbol>"#,
+                marker.replace("name=\"0\"", "name=\"@0@0\"")
+            )
+        } else {
+            marker
+        };
+        let qml = format!(r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols>{symbol}</symbols></renderer-v2></qgis>"#);
+        let mut report = Report::default();
+        let strokes = read_style(&qml, "l", &mut report).unwrap().line_strokes.unwrap();
+        let [st] = strokes.as_slice() else { panic!("{strokes:?}") };
+        let m = st.markers.unwrap();
+        assert_eq!(m.mark, crate::LineMark::Hash);
+        ((m.size, st.width.unwrap(), st.color.unwrap()), report)
+    };
+    let red = Rgba::rgb(255, 0, 0);
+    for along in [false, true] {
+        let (flat, report) = read(r#"<Option name="cap_style" value="flat"/>"#, along);
+        assert_eq!(flat, (10.0, 2.0, red));
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        let (square, report) = read("", along);
+        assert_eq!(square, (12.0, 2.0, red));
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        let (_, report) = read(r#"<Option name="cap_style" value="round"/><Option name="outline_style" value="dash"/>"#, along);
+        assert!(
+            report.notes.iter().any(|n| n.text.contains("round ends"))
+                && report.notes.iter().any(|n| n.text.contains("dashed line markers")),
+            "{:?}",
+            report.notes
+        );
+        let (none, _) = read(r#"<Option name="outline_style" value="no"/>"#, along);
+        assert_eq!(none.2.a(), 0);
+    }
+    // Square ends on a point line marker sized by expression scale with the length: said. Flat ends don't.
+    let sized_line = |cap: &str| {
+        format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" value="line"/><Option name="outline_color" value="255,0,0,255"/><Option name="outline_width" value="2"/><Option name="outline_width_unit" value="Pixel"/><Option name="size" value="10"/><Option name="size_unit" value="Pixel"/>{cap}</Option>{}</layer></symbol></symbols></renderer-v2></qgis>"#,
+            dd(&[("size", "&quot;v&quot;")])
+        )
+    };
+    let mut report = Report::default();
+    read_style(&sized_line(""), "l", &mut report).unwrap();
+    assert!(
+        report.notes.iter().any(|n| n.loss == Some(LossCode::ApproximatedQgisImport) && n.text.contains("square or round ends")),
+        "{:?}",
+        report.notes
+    );
+    let mut report = Report::default();
+    read_style(&sized_line(r#"<Option name="cap_style" value="flat"/>"#), "l", &mut report).unwrap();
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 /// A layer of points with the fields QGIS's generated rule-based style filters by.
@@ -3611,6 +4433,9 @@ fn diagrams_carry_over_as_pie_diagrams() {
     ] {
         assert!(said(&report, part), "{part}: {:?}", report.notes);
     }
+    // The categories past the cap are a coded loss (#4599).
+    let past = report.notes.iter().find(|n| n.text.contains("diagram categories past")).and_then(|n| n.loss);
+    assert_eq!(past, Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{:?}", report.notes);
     // Switched off: none, and nothing to say.
     let (d, report) = style(&qml(r##"<DiagramCategory enabled="0"><attribute field="a" color="#ff0000"/></DiagramCategory>"##, ""));
     assert!(d.is_none() && report.notes.is_empty(), "{:?}", report.notes);
@@ -4773,19 +5598,49 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
         ]
     );
     // Features whose height is no number lie flat, counted; numbers alone say nothing.
+    let square = || {
+        Some(rustgis_data::Geometry::Polygon(vec![vec![vec![
+            rustgis_geom::Coord::new(0.0, 0.0),
+            rustgis_geom::Coord::new(1.0, 0.0),
+            rustgis_geom::Coord::new(1.0, 1.0),
+            rustgis_geom::Coord::new(0.0, 0.0),
+        ]]]))
+    };
     let mut l = polygons_in(Crs::Epsg(2056));
     for v in [rustgis_data::Value::Int(4), rustgis_data::Value::Null, rustgis_data::Value::Text("tall".into())] {
-        l.dataset.push(None, vec![rustgis_data::Value::Text("a".into()), v]);
+        l.dataset.push(square(), vec![rustgis_data::Value::Text("a".into()), v]);
     }
     s.apply(&mut l);
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(l.extrusion.is_some());
     assert_eq!(texts(&report), ["the 2.5D height of 2 of 3 features, whose `value` is no number above 0: drawn flat"]);
+    // A loss of how the layer is drawn, so `--strict` sees it.
+    assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedQgisImport));
+    // A feature without a geometry draws nothing: not counted.
+    let mut bare = l.clone();
+    bare.dataset.push(None, vec![rustgis_data::Value::Text("d".into()), rustgis_data::Value::Null]);
+    let mut report = Report::default();
+    s.check_extrusion(&mut bare, "polygons", &mut report);
+    assert_eq!(texts(&report), ["the 2.5D height of 2 of 4 features, whose `value` is no number above 0: drawn flat"]);
     l.dataset.features.truncate_rows(1);
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // With a height for rows whose field holds no number, only numbers of 0 or less lie flat.
+    let mut fallback = s.clone();
+    if let Some(Some(x)) = fallback.extrusion.as_mut() {
+        x.height = 4.0;
+    }
+    l.dataset.push(square(), vec![rustgis_data::Value::Text("b".into()), rustgis_data::Value::Null]);
+    let mut report = Report::default();
+    fallback.check_extrusion(&mut l, "polygons", &mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    l.dataset.push(square(), vec![rustgis_data::Value::Text("c".into()), rustgis_data::Value::Int(-2)]);
+    let mut report = Report::default();
+    fallback.check_extrusion(&mut l, "polygons", &mut report);
+    assert_eq!(texts(&report), ["the 2.5D height of 1 of 3 features, whose `value` is a number of 0 or less: drawn flat"]);
+    l.dataset.features.truncate_rows(1);
     // A layer read in place holds only its view's rows: said, without a count. Its source not
     // open yet (none here), its units are taken as metres, said.
     l.dataset.features.truncate_rows(0);
@@ -4930,7 +5785,10 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let h = s.heat.clone().unwrap();
     assert!((h.radius - 8.0 * 96.0 / 25.4).abs() < 1e-9 && !h.metres, "{h:?}");
     assert_eq!((h.weight.as_deref(), h.max), (Some("value"), None));
-    assert_eq!(ramp_at(&h, 0.0), Rgba::new(255, 255, 178, 0));
+    // At 0 the opacity the ramp reaches just past it, which RustGIS's fade takes down to clear
+    // there, as QGIS's ramp rises from clear (no density at all is drawn by neither).
+    assert_eq!(ramp_at(&h, 0.0), Rgba::new(255, 255, 178, 104));
+    assert_eq!(crate::effects::heat_colour(&h.ramp, 0.0).a(), 0);
     assert_eq!(ramp_at(&h, 0.5), Rgba::rgb(253, 141, 60));
     assert_eq!(ramp_at(&h, 1.0), Rgba::rgb(189, 0, 38));
     let t = texts(&report);
@@ -5362,6 +6220,15 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("point displacement distance in map units, taken as QGIS's default 3 mm")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("centre symbol's square shape, drawn as a circle")), "{t:?}");
+    // Losses of how the layer is drawn, so `--strict` sees them.
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("drawn as a circle") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedQgisImport)),
+        "{:?}",
+        report.notes
+    );
     // A centre outline dashed and 0.5 mm wide: drawn solid and half a point wide, noted; a clear
     // centre symbol keeps its place and draws nothing, as in QGIS, unnoted.
     let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
@@ -5897,6 +6764,163 @@ fn a_file_that_is_not_qgis_says_its_root_whole() {
     }
 }
 
+/// Issue #3527: `projectCrs` and `maplayer/srs` resolve embedded `<wkt>` (preferred) or `<proj4>`
+/// when `<authid>` is QGIS-local (`USER:…`), blank, or unknown, and report parser errors when
+/// neither works.
+#[test]
+fn embedded_crs_prefers_wkt_falls_back_to_proj4_and_reports_errors() {
+    const WKT: &str = r#"PROJCS["Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+    const PROJ: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+    const REORDERED_PROJ: &str = "+lat_0=0 +lon_0=39 +proj=tmerc +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+    const UNSHIFTED_PROJ: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +units=m +no_defs";
+
+    let qgs = format!(
+        r#"<qgis>
+        <projectCrs><spatialrefsys><authid>USER:100001</authid><wkt>{WKT}</wkt><proj4>{PROJ}</proj4></spatialrefsys></projectCrs>
+        <projectlayers>
+          <maplayer type="raster"><id>l1</id><layername>ProjOnly</layername><provider>gdal</provider><datasource>a.asc</datasource>
+            <srs><spatialrefsys><authid></authid><wkt></wkt><proj4>{REORDERED_PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l2</id><layername>BadWktGoodProj</layername><provider>gdal</provider><datasource>b.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100002</authid><wkt>garbage</wkt><proj4>{PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l3</id><layername>Unusable</layername><provider>gdal</provider><datasource>c.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100003</authid><wkt>bad wkt</wkt><proj4>bad proj</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l4</id><layername>Unshifted</layername><provider>gdal</provider><datasource>d.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100004</authid><proj4>{UNSHIFTED_PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+        </projectlayers></qgis>"#
+    );
+    let mut report = Report::default();
+    let project = read_project(&qgs, "", &mut report).unwrap();
+    // Map prefers WKT over PROJ4 and retains authid for notes.
+    assert!(project.crs.as_deref().is_some_and(|c| c.contains("PROJCS[\"Custom GK7\"")), "{:?}", project.crs);
+    assert_eq!(project.crs_authid.as_deref(), Some("USER:100001"));
+    assert_eq!(project.crs_error, None);
+    assert!(project.crs_notes.is_empty(), "{:?}", project.crs_notes);
+
+    // Blank authid + reordered PROJ4 resolves cleanly.
+    let l1 = &project.layers[0];
+    assert!(l1.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")));
+    assert_eq!(l1.crs_authid, None);
+    assert_eq!(l1.crs_error, None);
+    assert!(l1.crs_notes.is_empty(), "{:?}", l1.crs_notes);
+
+    // Garbage WKT falls back to valid PROJ4.
+    let l2 = &project.layers[1];
+    assert!(l2.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")));
+    assert_eq!(l2.crs_error, None);
+
+    // Garbage WKT + garbage PROJ4 reports both definition kinds and parser errors.
+    let l3 = &project.layers[2];
+    assert_eq!(l3.crs, None);
+    let err = l3.crs_error.as_deref().expect("error reported");
+    assert!(err.contains("WKT:") && err.contains("PROJ:"), "{err}");
+
+    // Unshifted non-WGS84 ellipsoid carries LossCode::ApproximatedDatum.
+    let l4 = &project.layers[3];
+    assert!(l4.crs.is_some());
+    assert_eq!(l4.crs_notes.iter().map(|n| n.loss).collect::<Vec<_>>(), vec![Some(LossCode::ApproximatedDatum)]);
+}
+
+/// Issue #4859: an embedded WKT naming a vertical system for heights, a compound system's or one
+/// written after the horizontal system, is read as its horizontal system with a
+/// `dropped.vertical-crs` note beside any other (also on an accepted `<authid>` and on another
+/// body's compound system); a system without one gives no such note.
+#[test]
+fn embedded_crs_says_its_vertical_system_is_dropped() {
+    use rustgis_data::raster::{Crs, wkt::to_wkt};
+    let utm = to_wkt(Crs::Epsg(32631)).unwrap();
+    let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+    let unshifted = r#"GEOGCS["g",DATUM["Unheard_Of",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+    let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    let srs = |authid: &str, wkt: &str| format!("<srs><spatialrefsys><authid>{authid}</authid><wkt>{wkt}</wkt></spatialrefsys></srs>");
+    let layers = [
+        ("USER:100001", format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#)),
+        ("USER:100001", format!("{utm},{vert_cs}")),
+        ("USER:100001", format!(r#"COMPD_CS["g + NAVD88 height",{unshifted},{vert_cs}]"#)),
+        ("USER:100001", utm.clone()),
+        ("EPSG:32631", format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#)),
+        ("EPSG:32631", utm.clone()),
+        ("USER:100002", format!(r#"COMPD_CS["Mars + NAVD88 height",{mars},{vert_cs}]"#)),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (authid, wkt))| {
+        format!(r#"<maplayer type="raster"><id>l{i}</id><layername>L{i}</layername><provider>gdal</provider><datasource>{i}.asc</datasource>{}</maplayer>"#, srs(authid, wkt))
+    })
+    .collect::<String>();
+    let qgs = format!(
+        r#"<qgis><projectCrs><spatialrefsys><authid>USER:100000</authid><wkt>COMPD_CS["c",{utm},{vert_cs}]</wkt></spatialrefsys></projectCrs><projectlayers>{layers}</projectlayers></qgis>"#
+    );
+    let mut report = Report::default();
+    let project = read_project(&qgs, "", &mut report).unwrap();
+    let codes = |notes: &[rustgis_data::loss::Note]| notes.iter().map(|n| n.loss).collect::<Vec<_>>();
+    let vertical = Some(LossCode::DroppedVerticalCrs);
+    assert_eq!(codes(&project.crs_notes), vec![vertical], "{:?}", project.crs_notes);
+    assert!(project.crs_notes.iter().all(|n| n.contains("('NAVD88 height')")), "{:?}", project.crs_notes);
+    let [compound, trailing, custom, clean, authid_compound, authid_clean, planetary] = &project.layers[..] else {
+        panic!("{:?}", project.layers)
+    };
+    // The horizontal system is kept, read as before.
+    for l in [compound, trailing, clean, authid_compound, authid_clean] {
+        assert_eq!(l.crs.as_deref(), Some("EPSG:32631"), "{}", l.name);
+        assert_eq!(l.crs_error, None, "{}", l.name);
+    }
+    assert_eq!(codes(&compound.crs_notes), vec![vertical]);
+    // Written after the horizontal system it was refused before, falling back to nothing.
+    assert_eq!(codes(&trailing.crs_notes), vec![vertical]);
+    // Beside another loss, each keeps its own code.
+    assert_eq!(codes(&custom.crs_notes), vec![Some(LossCode::ApproximatedDatum), vertical]);
+    assert!(clean.crs_notes.is_empty(), "{:?}", clean.crs_notes);
+    // An accepted authid with a compound WKT still notes the dropped vertical system; clean none.
+    assert_eq!(codes(&authid_compound.crs_notes), vec![vertical], "{:?}", authid_compound.crs_notes);
+    assert!(authid_clean.crs_notes.is_empty(), "{:?}", authid_clean.crs_notes);
+    // Another body's compound system keeps its single vertical note without duplicating the body note.
+    assert!(planetary.crs.is_some() && planetary.crs_error.is_none(), "{planetary:?}");
+    assert_eq!(codes(&planetary.crs_notes), vec![vertical], "{:?}", planetary.crs_notes);
+
+    // When `<wkt>` fails to build a transformer (or parse) and `<proj4>` succeeds as fallback,
+    // any vertical system named in `<wkt>` is still reported.
+    let bad_proj = r#"PROJCS["Unsupported",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Not_A_Real_Projection"],UNIT["metre",1]]"#;
+    let fallback_qgs = format!(
+        r#"<qgis><projectlayers><maplayer type="raster"><id>fb</id><layername>Fallback</layername><provider>gdal</provider><datasource>fb.asc</datasource>
+        <srs><spatialrefsys><authid>USER:100003</authid><wkt>COMPD_CS["Bad + NAVD88",{bad_proj},{vert_cs}]</wkt><proj4>+proj=tmerc +lat_0=0 +lon_0=3 +k=0.9996 +x_0=500000 +y_0=0 +datum=WGS84 +units=m +no_defs</proj4></spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+    );
+    let mut fb_report = Report::default();
+    let fb_project = read_project(&fallback_qgs, "", &mut fb_report).unwrap();
+    let fb = &fb_project.layers[0];
+    assert!(fb.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")), "{fb:?}");
+    assert_eq!(fb.crs_error, None);
+    assert_eq!(codes(&fb.crs_notes), vec![vertical], "{:?}", fb.crs_notes);
+}
+
+#[test]
+fn report_lost_notified_deduplicates_listed_and_overflow_entries() {
+    let mut report = Report::default();
+    report.lost_notified("Grid", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped");
+    assert_eq!(report.notes.len(), 1);
+    assert_eq!(report.notes[0].count, 1);
+    assert_eq!(report.unnotified_count(0), 0);
+
+    // Fill the report to its cap, then add one already-notified overflow loss and one unnotified
+    // overflow loss of the same kind and code: both go into the closing entry, whose text updates,
+    // while `unnotified_count` excludes only the already-notified one.
+    for i in 1..MAX_NOTES {
+        report.approximated("Fill", format!("note {i}"));
+    }
+    report.lost_notified("GridOverflow", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped 1");
+    let closing = report.notes.len() - 1;
+    assert_eq!(report.notes[closing].layer, "");
+    assert_eq!(report.notes[closing].count, 1);
+    assert_eq!(report.unnotified_count(closing), 0);
+
+    report.lost("OtherOverflow", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped 2");
+    assert_eq!(report.notes[closing].count, 2);
+    assert_eq!(report.unnotified_count(closing), 1);
+}
+
 #[test]
 fn rule_values_past_the_classes_kept_are_noted() {
     // 3,000 rules of two values each: 6,000 values, past the 4,096 classes kept.
@@ -5917,4 +6941,536 @@ fn rule_values_past_the_classes_kept_are_noted() {
     let mut report = Report::default();
     read_style(qml, "points", &mut report).unwrap();
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// A rule-based renderer with the rules `rules` and one marker symbol, `0`, as QGIS writes it.
+fn rule_renderer(rules: &str) -> String {
+    format!(
+        r#"<renderer-v2 type="RuleRenderer" symbollevels="0" enableorderby="0" forceraster="0"><rules key="{{root}}">{rules}</rules>
+        <symbols><symbol type="marker" name="0" alpha="1"><layer class="SimpleMarker" enabled="1" pass="0"><Option type="Map">
+        <Option type="QString" name="color" value="0,0,255,255"/><Option type="QString" name="name" value="circle"/>
+        <Option type="QString" name="size" value="4"/></Option></layer></symbol></symbols></renderer-v2>"#
+    )
+}
+
+#[test]
+fn rules_none_of_which_draws_draw_nothing() {
+    let hidden = Renderer::Single(symbol::hidden());
+    // Every rule switched off (#4608), a switched-off rule with a rule under it, a rule with no
+    // symbol, and no rule: QGIS draws no feature, and neither does RustGIS, with nothing to say.
+    for rules in [
+        r#"<rule key="{r1}" symbol="0" active="0" label="off"/>"#,
+        r#"<rule key="{r1}" active="0"><rule key="{r2}" filter="TRUE" symbol="0"/></rule>"#,
+        r#"<rule key="{r1}" filter="TRUE" label="no symbol"/>"#,
+        "",
+    ] {
+        let qml = format!(r#"<qgis version="3.34.0">{}</qgis>"#, rule_renderer(rules));
+        let mut report = Report::default();
+        let s = read_style(&qml, "pts", &mut report).unwrap();
+        assert_eq!(s.renderer.as_ref(), Some(&hidden), "{rules}");
+        assert!(report.notes.is_empty(), "{rules}: {:?}", report.notes);
+        // The layer's own symbol goes, as with QGIS's null renderer.
+        let mut l = rule_points(&[("a", 1, "p")]);
+        assert_ne!(l.renderer, hidden);
+        s.apply(&mut l);
+        assert_eq!(l.renderer, hidden, "{rules}");
+        // A polygon layer raised before lies flat: nothing of it is drawn.
+        let mut l = crate::Layer::new(1, rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Polygon, Vec::new()));
+        l.extrusion = Some(crate::effects::Extrusion::default());
+        s.apply(&mut l);
+        assert!(l.extrusion.is_none() && l.renderer == hidden, "{rules}");
+    }
+    // One rule that draws beside one switched off: its symbol.
+    let qml = format!(
+        r#"<qgis version="3.34.0">{}</qgis>"#,
+        rule_renderer(r#"<rule key="{r1}" symbol="0" active="0"/><rule key="{r2}" symbol="0"/>"#)
+    );
+    let s = read_style(&qml, "pts", &mut Report::default()).unwrap();
+    assert!(matches!(s.renderer, Some(Renderer::Single(sym)) if sym.fill == Rgba::rgb(0, 0, 255)), "{:?}", s.renderer);
+    // Rules nested deeper than RustGIS reads, left out and said: one of them may draw, so nothing
+    // is hidden on their account.
+    let deep = format!("{}{}", r#"<rule filter="TRUE">"#.repeat(40) + r#"<rule filter="TRUE" symbol="0"/>"#, "</rule>".repeat(40));
+    let mut report = Report::default();
+    let s = read_style(&format!(r#"<qgis version="3.34.0">{}</qgis>"#, rule_renderer(&deep)), "pts", &mut report).unwrap();
+    assert_ne!(s.renderer.as_ref(), Some(&hidden));
+    assert!(report.notes.iter().any(|n| n.text.contains("nested more than 32 deep")), "{:?}", report.notes);
+}
+
+#[test]
+fn a_cluster_or_displacement_round_a_renderer_that_draws_nothing_groups_nothing() {
+    let hidden = Renderer::Single(symbol::hidden());
+    let centre = r#"<symbol type="marker" name="centerSymbol" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map">
+        <Option type="QString" name="color" value="255,0,0,255"/></Option></layer></symbol>"#;
+    let off = rule_renderer(r#"<rule key="{r1}" symbol="0" active="0" label="off"/>"#);
+    // Categories by an expression that doesn't read, none switched on: every feature drawn as
+    // nothing, said.
+    let categories = r#"<renderer-v2 type="categorizedSymbol" attr=""><categories><category value="a" symbol="0" render="false"/></categories>
+        <symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2>"#;
+    for wrapper in ["pointCluster", "pointDisplacement"] {
+        for inner in [off.as_str(), r#"<renderer-v2 type="nullSymbol"/>"#, categories] {
+            let qml = format!(
+                r#"<qgis version="3.34.0"><renderer-v2 type="{wrapper}" tolerance="10" toleranceUnit="MM">{inner}{centre}</renderer-v2></qgis>"#
+            );
+            let mut report = Report::default();
+            let s = read_style(&qml, "pts", &mut report).unwrap();
+            assert!(s.cluster.is_none() && s.displacement.is_none() && s.grouping_notes.is_empty(), "{wrapper}: {:?}", s.grouping_notes);
+            assert_eq!(s.renderer.as_ref(), Some(&hidden), "{wrapper}");
+            let said = if inner == categories {
+                vec![
+                    "its classes by the expression ``, empty or too long to read: every feature drawn as nothing: no category is drawn"
+                        .to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(report.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>(), said, "{wrapper}");
+            // A layer grouped before is grouped no more: it draws nothing.
+            let mut l = rule_points(&[("a", 1, "p"), ("a", 2, "q")]);
+            l.aggregation = Some(crate::effects::Aggregation {
+                cluster: Some(crate::effects::Cluster::default()),
+                ..crate::effects::Aggregation::bins(true, 24.0)
+            });
+            s.apply(&mut l);
+            assert!(l.clusters().is_none() && l.renderer == hidden, "{wrapper}: {:?}", l.aggregation);
+        }
+        // Round a rule that draws, it groups as before.
+        let on = rule_renderer(r#"<rule key="{r1}" symbol="0"/>"#);
+        let qml = format!(
+            r#"<qgis version="3.34.0"><renderer-v2 type="{wrapper}" tolerance="10" toleranceUnit="MM">{on}{centre}</renderer-v2></qgis>"#
+        );
+        let s = read_style(&qml, "pts", &mut Report::default()).unwrap();
+        let cluster = wrapper == "pointCluster";
+        assert_eq!((s.cluster.is_some(), s.displacement.is_some()), (cluster, !cluster), "{wrapper}");
+    }
+}
+
+#[test]
+fn a_shadow_left_out_is_said_only_to_be_left_out() {
+    use rustgis_data::loss::LossCode;
+    let on = r#"<Option type="Map"><Option name="enabled" value="1"/></Option>"#;
+    // A stack with a drop shadow (and `more` effects before it) over its symbols.
+    let stack = |shadow: &str, more: &str| {
+        format!(
+            r#"<effect enabled="1" type="effectStack">{more}<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/>{shadow}</Option></effect><effect type="drawSource">{on}</effect></effect>"#
+        )
+    };
+    // Blended normally, as RustGIS draws a shadow; with no mode, QGIS's multiply, which it doesn't.
+    let normal = stack(r#"<Option name="blend_mode" value="0"/>"#, "");
+    let multiply = stack("", "");
+    let marker = r#"<symbols><symbol type="marker" name="0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"/></layer></symbol></symbols>"#;
+    let qml = |outer: &str, inner: &str| {
+        format!(
+            r#"<qgis version="3.34.0"><renderer-v2 type="pointCluster" tolerance="3" toleranceUnit="MM">{outer}<renderer-v2 type="singleSymbol">{inner}{marker}</renderer-v2></renderer-v2></qgis>"#
+        )
+    };
+    let read = |outer: &str, inner: &str| {
+        let mut report = Report::default();
+        let s = read_style(&qml(outer, inner), "pts", &mut report).unwrap();
+        let coded: Vec<(LossCode, String)> = report.notes.iter().filter_map(|n| Some((n.loss?, n.text.clone()))).collect();
+        (s, coded)
+    };
+    let left_out = (LossCode::DroppedStyleEffect, "a shadow or glow of the renderer inside another renderer that has its own".to_string());
+    let blending = (LossCode::ApproximatedStyleEffect, "drop shadows' blending modes, drawn as RustGIS blends them".to_string());
+    // The outer shadow drawn as it is, the inner one left out (#4608): only that it is left out.
+    let (s, coded) = read(&normal, &multiply);
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    assert!(s.shadow.flatten().is_some());
+    // The outer one alone: nothing said.
+    assert_eq!(read(&normal, "").1, []);
+    // The inner one alone is drawn: how, said.
+    assert_eq!(read("", &multiply).1, [blending]);
+    // What the inner stack holds that RustGIS draws none of is left out too, and said.
+    let (_, coded) =
+        read(&normal, &stack("", r#"<effect type="innerShadow"><Option type="Map"><Option name="enabled" value="1"/></Option></effect>"#));
+    assert_eq!(coded, [(LossCode::DroppedStyleEffect, "draw effects RustGIS hasn't: inner shadows".to_string()), left_out.clone()]);
+    // Of an inner shadow and glow, the glow is taken and the shadow left out: how the glow is
+    // drawn (as QGIS draws it here, nothing to say), not how the shadow would be.
+    let glow = r#"<effect type="outerGlow"><Option type="Map"><Option name="enabled" value="1"/></Option></effect>"#;
+    let (s, coded) = read(&normal, &stack("", glow));
+    assert!(s.glow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // The one left out drawn over the symbols, the one taken under them: nothing said of drawing
+    // over them, nor the other way round (the wrapper's glow, the inner shadow taken).
+    let shadow_fx = r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="0"/></Option></effect>"#;
+    let source = format!(r#"<effect type="drawSource">{on}</effect>"#);
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{glow}{source}{shadow_fx}</effect>"#);
+    let (s, coded) = read(&normal, &inner);
+    assert!(s.glow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // The one taken drawn over the symbols: said.
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{source}{glow}{shadow_fx}</effect>"#);
+    let over = (LossCode::ApproximatedStyleEffect, "drop shadows and outer glows drawn over its symbols, drawn under them".to_string());
+    assert_eq!(read(&normal, &inner).1, [over, left_out.clone()]);
+    let outer_glow = format!(r#"<effect enabled="1" type="effectStack">{glow}{source}</effect>"#);
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{source}{glow}</effect>"#);
+    let (s, coded) = read(&outer_glow, &inner);
+    assert!(s.shadow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // An inner stack with no Source effect, both of its kinds the wrapper's: only left out. Taken,
+    // it is said to be drawn with its symbols.
+    let both = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{glow}{source}</effect>"#);
+    let no_source = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{glow}</effect>"#);
+    assert_eq!(read(&both, &no_source).1, std::slice::from_ref(&left_out));
+    let without = (
+        LossCode::ApproximatedStyleEffect,
+        "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them".to_string(),
+    );
+    assert_eq!(read("", &no_source).1, [without]);
+}
+
+/// QGIS's inverted polygon and merged feature renderers (written by QGIS 4.4.0) become Fill
+/// outside and Merge features, drawn by the renderer inside them; "Merge polygons before
+/// rendering" merges too, a merged feature renderer around an inverted one fills outside the
+/// merged polygons, and an inverted one around a merged one draws nothing, as QGIS draws them. A
+/// layer that can't take them draws with the renderer inside, said.
+#[test]
+fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
+    use rustgis_data::GeometryType as G;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let read = |name: &str, layer: &str| {
+        let mut report = Report::default();
+        let s = read_style(&std::fs::read_to_string(dir.join(format!("renderer-{name}.qml"))).unwrap(), layer, &mut report).unwrap();
+        (s, report)
+    };
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    use rustgis_data::loss::LossCode::{ApproximatedMergedFeatures as Merged, ApproximatedPolygonsInverted as Inverted};
+    let codes = |r: &Report| r.notes.iter().map(|n| n.loss).collect::<Vec<_>>();
+    let layer_of = |kind: G| crate::Layer::new(1, rustgis_data::Dataset::new("p", kind, Vec::new()));
+    for (name, merged, inverted) in [
+        ("invertedPolygonRenderer", false, true),
+        ("invertedPolygonRenderer-merged-first", false, true),
+        ("invertedPolygonRenderer-categorizedSymbol", false, true),
+        ("mergedFeatureRenderer", true, false),
+        ("mergedFeatureRenderer-categorizedSymbol", true, false),
+        ("mergedFeatureRenderer-invertedPolygonRenderer", true, true),
+    ] {
+        let (s, report) = read(name, "polygons");
+        assert_eq!((s.merged, s.inverted), (merged, inverted), "{name}");
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+        assert_eq!(s.merged_first, name.ends_with("merged-first"), "{name}");
+        let mut l = layer_of(G::Polygon);
+        s.apply(&mut l);
+        assert_eq!((l.merged, l.inverted), (merged || s.merged_first, inverted), "{name}");
+        let classes = matches!(s.renderer, Some(crate::Renderer::Unique { .. }));
+        assert_eq!(classes, name.ends_with("categorizedSymbol"), "{name}: {:?}", s.renderer);
+        let mut report = Report::default();
+        s.check_merged(&l, "polygons", &mut report);
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+    }
+
+    // Lines merge, and aren't filled outside: said.
+    let (s, report) = read("mergedFeatureRenderer-lines", "lines");
+    assert!(s.merged && !s.inverted && report.notes.is_empty(), "{:?}", report.notes);
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(lines.merged);
+    let (s, _) = read("invertedPolygonRenderer-merged-first", "lines");
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(!lines.inverted && !lines.merged, "its merge goes with the fill");
+    let mut report = Report::default();
+    s.check_merged(&lines, "lines", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its inverted polygon renderer (its polygons merged first), which fills only around polygons: drawn by the renderer inside it"]
+    );
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    // Points merge nothing.
+    let (s, _) = read("mergedFeatureRenderer", "points");
+    let mut points = layer_of(G::Point);
+    s.apply(&mut points);
+    assert!(!points.merged);
+    let mut report = Report::default();
+    s.check_merged(&points, "points", &mut report);
+    assert_eq!(texts(&report), ["its merged feature renderer, which merges only lines and polygons: drawn by the renderer inside it"]);
+    assert_eq!(codes(&report), [Some(Merged)]);
+    // A graphics layer takes neither.
+    let (s, _) = read("mergedFeatureRenderer-invertedPolygonRenderer", "polygons");
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    assert!(!graphics.merged && !graphics.inverted);
+    let mut report = Report::default();
+    s.check_merged(&graphics, "graphics", &mut report);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)], "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| n.text.ends_with(": each graphic keeps its own symbol")), "{:?}", report.notes);
+
+    // Kept on a layer styled feature by feature, drawn apart: said with its loss code.
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    l.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert!(l.merged && l.inverted);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)]);
+    assert!(report.notes.iter().all(|n| n.text.contains("an extruded layer stands each feature up")), "{:?}", report.notes);
+    assert!(report.notes[1].text.starts_with("its merged feature renderer, kept, its features drawn apart"), "{:?}", report.notes);
+    // Merged by "Merge polygons before rendering" alone: said as that, not as a merged feature renderer.
+    let (s, _) = read("invertedPolygonRenderer-merged-first", "polygons");
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    l.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)]);
+    assert!(
+        report.notes[1].text.starts_with("its inverted polygon renderer's Merge polygons before rendering, kept, its polygons drawn apart"),
+        "{:?}",
+        report.notes
+    );
+
+    // An inverted polygon renderer around a merged feature renderer draws nothing, as in QGIS.
+    let (s, report) = read("invertedPolygonRenderer-mergedFeatureRenderer", "polygons");
+    assert!(s.draws_nothing && !s.merged && !s.inverted && !s.merged_first);
+    assert!(report.notes.is_empty(), "said where applied: {:?}", report.notes);
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: nor does RustGIS"]
+    );
+    // The layer's own expressions don't paint it either.
+    assert_eq!(s.symbol_by, Some(crate::symbol_by::SymbolBy::default()));
+    // A graphics layer keeps drawing each graphic's own symbol: said so.
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    let mut report = Report::default();
+    s.check_merged(&graphics, "graphics", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: each graphic keeps its own symbol"]
+    );
+    assert_eq!(codes(&report), [Some(Inverted)]);
+
+    // A style without either replaces a layer's merge and fill, as QGIS's renderer replaces them.
+    let (s, _) = read("singleSymbol", "polygons");
+    let mut l = layer_of(G::Polygon);
+    (l.merged, l.inverted) = (true, true);
+    s.apply(&mut l);
+    assert!(!l.merged && !l.inverted);
+    assert_eq!(
+        s.own_merge_replaced((true, true), &l).as_deref(),
+        Some("the layer's Merge features and Fill outside, turned off: the style's renderer has neither")
+    );
+    assert_eq!(s.own_merge_replaced((false, false), &l), None);
+
+    // A wrapper with no renderer inside it draws as the layer did, said.
+    let mut report = Report::default();
+    let s = read_style(r#"<qgis><renderer-v2 type="invertedPolygonRenderer" preprocessing="0"/></qgis>"#, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none() && !s.inverted);
+    assert_eq!(texts(&report), ["its inverted polygon renderer, which has no renderer inside it to draw with"]);
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    let mut report = Report::default();
+    let s = read_style(r#"<qgis><renderer-v2 type="mergedFeatureRenderer"/></qgis>"#, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none() && !s.merged);
+    assert_eq!(texts(&report), ["its merged feature renderer, which has no renderer inside it to draw with"]);
+    assert_eq!(codes(&report), [Some(Merged)]);
+    // One whose renderer inside reads as none (a single symbol without its symbol): said too.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="invertedPolygonRenderer"><renderer-v2 type="singleSymbol"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none());
+    assert_eq!(texts(&report), ["its inverted polygon renderer, whose renderer inside it has nothing to draw with"]);
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    // Around a heat map, the heat map is drawn: said as that.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="mergedFeatureRenderer"><renderer-v2 type="heatmapRenderer" radius="10"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "points", &mut report).unwrap();
+    assert!(s.heat.is_some(), "{:?}", report.notes);
+    let said = texts(&report);
+    assert!(said.iter().any(|t| t == "its merged feature renderer, around a heat map renderer: the heat map drawn without it"), "{said:?}");
+}
+
+/// Label rules past the first 64 a QGIS style holds are left out as a coded loss, so `--strict`,
+/// Python and MCP see it; a style within the cap says nothing of it (#4599).
+#[test]
+fn label_rules_past_the_cap_are_a_coded_loss() {
+    let qml = |n: usize| {
+        let rules: String = (0..n)
+            .map(|i| format!(r#"<rule key="r{i}" filter="&quot;kind&quot; = 'k{i}'" description="Rule {i}"><settings><text-style fieldName="name" fontSize="9"/></settings></rule>"#))
+            .collect();
+        format!(
+            r#"<qgis version="3.40.0" labelsEnabled="1"><labeling type="rule-based"><rules key="root">{rules}</rules></labeling></qgis>"#
+        )
+    };
+    let past = |n: usize| {
+        let mut report = Report::default();
+        read_style(&qml(n), "points", &mut report).unwrap();
+        report.notes.iter().filter(|n| n.text.contains("label rules past")).map(|n| (n.text.clone(), n.loss)).collect::<Vec<_>>()
+    };
+    assert_eq!(past(65), [("label rules past the first 64".to_string(), Some(rustgis_data::loss::LossCode::DroppedOverLimit))]);
+    assert_eq!(past(64), []);
+    // Rules past the 256 read or nested more than 32 deep are also coded `dropped.over-limit`;
+    // within 32 deep gives none.
+    let nested = |depth: usize| {
+        let deep = format!(
+            r#"{}<rule key="leaf"><settings><text-style fieldName="name" fontSize="9"/></settings></rule>{}"#,
+            r#"<rule key="n">"#.repeat(depth),
+            "</rule>".repeat(depth),
+        );
+        let xml = format!(
+            r#"<qgis version="3.40.0" labelsEnabled="1"><labeling type="rule-based"><rules key="root">{deep}</rules></labeling></qgis>"#
+        );
+        let mut report = Report::default();
+        read_style(&xml, "points", &mut report).unwrap();
+        report.notes.iter().filter(|n| n.text.contains("nested more than 32 deep")).map(|n| (n.text.clone(), n.loss)).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        nested(33),
+        [(
+            "1 of its label rules, past the 256 RustGIS reads or nested more than 32 deep".to_string(),
+            Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+        )]
+    );
+    assert_eq!(nested(32), []);
+}
+
+/// QGIS's size and number assistants scale a field's or an expression's values as QGIS 4.4.0's
+/// `QgsSizeScaleTransformer` and `QgsGenericNumericTransformer` do, rather than drawing the values
+/// themselves: as a size by the field's range where RustGIS sizes alike, else as an expression.
+#[test]
+fn an_assistants_scaling_carries_over() {
+    use crate::symbol_by::{SizeBy, SizeScaling};
+    let number = |k: &str, v: &str| format!(r#"<Option name="{k}" type="double" value="{v}"/>"#);
+    let range = |none: &str, exponent: &str, kind: &str, more: &str| {
+        let numbers: String =
+            [("exponent", exponent), ("maxSize", "11"), ("maxValue", "110"), ("minSize", "1"), ("minValue", "10"), ("nullSize", none)]
+                .iter()
+                .map(|(k, v)| number(k, v))
+                .collect();
+        format!(
+            r#"<Option name="transformer" type="Map"><Option name="d" type="Map">{numbers}{more}<Option name="scaleType" type="int" value="{kind}"/></Option><Option name="t" type="int" value="1"/></Option>"#
+        )
+    };
+    let field = r#"<Option name="field" type="QString" value="pop"/><Option name="type" type="int" value="2"/>"#;
+    let expression = r#"<Option name="expression" type="QString" value="&quot;pop&quot; * 2"/><Option name="type" type="int" value="3"/>"#;
+    let read = |kind: &str, name: &str, source: &str, assistant: &str| {
+        let (class, settings) = match kind {
+            "line" => (
+                "SimpleLine",
+                r#"<Option name="line_color" value="9,9,9,255"/><Option name="line_width" value="3"/><Option name="line_width_unit" value="MM"/>"#,
+            ),
+            _ => ("SimpleMarker", r#"<Option name="size" value="3"/><Option name="size_unit" value="MM"/>"#),
+        };
+        let text = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="{kind}" name="0" alpha="1"><layer class="{class}" enabled="1">
+            <Option type="Map">{settings}</Option><data_defined_properties><Option type="Map"><Option name="properties" type="Map">
+            <Option name="{name}" type="Map"><Option name="active" type="bool" value="true"/>{source}{assistant}</Option>
+            </Option></Option></data_defined_properties></layer></symbol></symbols></renderer-v2></qgis>"#
+        );
+        let mut report = Report::default();
+        let style = read_style(&text, "points", &mut report).unwrap();
+        let g = if kind == "line" { rustgis_data::GeometryType::Polyline } else { rustgis_data::GeometryType::Point };
+        let mut ds = rustgis_data::Dataset::new("points", g, vec![rustgis_data::Field::new("pop", rustgis_data::FieldType::Double)]);
+        for v in [Some(5.0), Some(35.0), Some(60.0), Some(200.0), None] {
+            ds.push(None, vec![v.map_or(rustgis_data::Value::Null, rustgis_data::Value::Float)]);
+        }
+        let mut l = crate::Layer::new(1, ds);
+        style.apply(&mut l);
+        (l, report)
+    };
+    let mm = |l: &crate::Layer| -> Vec<f64> {
+        let s = l.styler(None);
+        let line = l.geometry_type() == rustgis_data::GeometryType::Polyline;
+        (0..5).map(|r| s.symbol(r)).map(|s| f64::from(if line { s.stroke_width } else { s.size }) * 25.4 / 96.0).collect()
+    };
+    let close = |got: &[f64], want: &[f64]| {
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{got:?} not {want:?}");
+    };
+    // By area, a feature of no value at the marker's own size: Proportional Symbols.
+    let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", ""));
+    assert!(
+        matches!(&l.renderer, crate::Renderer::Proportional { field, .. } if field == "pop") && l.symbol_by.is_empty(),
+        "{:?}",
+        l.renderer
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    close(&mm(&l), &[1.0, 6.0, 8.071_067_8, 11.0, 3.0]);
+    // Another size for no value, Flannery's curve, an exponent of its own and an expression.
+    let (l, _) = read("marker", "size", field, &range("0", "0.5", "1", ""));
+    close(&mm(&l), &[1.0, 6.0, 8.071_067_8, 11.0, 0.0]);
+    let (l, _) = read("marker", "size", field, &range("3", "0.57", "2", ""));
+    close(&mm(&l), &[1.0, 5.537_595_8, 7.736_167_9, 11.0, 3.0]);
+    let (l, _) = read("marker", "size", field, &range("3", "0.7", "3", ""));
+    close(&mm(&l), &[1.0, 4.789_291_4, 7.155_722_1, 11.0, 3.0]);
+    // Scaling by area or Flannery's takes the exponent written, 1 when none is; a linear one doesn't.
+    for (kind, exponent, sizes) in
+        [("1", "2", [1.0, 1.625, 3.5, 11.0, 3.0]), ("2", "0.5", [1.0, 6.0, 8.071_067_8, 11.0, 3.0]), ("0", "2", [1.0, 3.5, 6.0, 11.0, 3.0])]
+    {
+        close(&mm(&read("marker", "size", field, &range("3", exponent, kind, "")).0), &sizes);
+    }
+    let bare = range("3", "0.5", "1", "").replace(&number("exponent", "0.5"), "");
+    close(&mm(&read("marker", "size", field, &bare).0), &[1.0, 3.5, 6.0, 11.0, 3.0]);
+    let (l, report) = read("marker", "size", expression, &range("3", "1", "0", ""));
+    assert!(matches!(l.renderer, crate::Renderer::Single(_)) && report.notes.is_empty(), "{:?}", report.notes);
+    close(&mm(&l), &[1.0, 7.0, 11.0, 11.0, 3.0]);
+    // A line's widths.
+    let (l, report) = read("line", "outlineWidth", field, &range("3", "1", "0", ""));
+    assert_eq!(
+        l.size_by.as_ref().map(|s: &SizeBy| (s.field.as_str(), s.min, s.max, s.scaling)),
+        Some(("pop", 10.0, 110.0, SizeScaling::Radius))
+    );
+    assert!(l.symbol_by.is_empty() && report.notes.is_empty(), "{:?}", report.notes);
+    close(&mm(&l), &[1.0, 3.5, 6.0, 11.0, 3.0]);
+    // A curve drawn by hand isn't followed: said. A straight one is no curve.
+    let curve = |y: &str| {
+        format!(
+            r#"<Option name="curve" type="Map"><Option name="x" type="QString" value="0,0.5,1"/><Option name="y" type="QString" value="{y}"/></Option>"#
+        )
+    };
+    let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve("0,0.2,1")));
+    close(&mm(&l), &[1.0, 6.0, 8.071_067_8, 11.0, 3.0]);
+    assert!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), "{:?}", report.notes);
+    let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve("0,0.5,1")));
+    assert!(matches!(l.renderer, crate::Renderer::Proportional { .. }) && report.notes.is_empty(), "{:?}", report.notes);
+    // A field's name too long for a layer's size by field comes in as the expression.
+    let long = field.replace("pop", &"p".repeat(257));
+    let (l, _) = read("marker", "size", &long, &range("3", "0.5", "1", ""));
+    assert!(matches!(l.renderer, crate::Renderer::Single(_)) && l.symbol_by.size.is_some(), "{:?}", l.renderer);
+    // On the diagonal but short of its ends, QGIS bends the values past them; of one point it doesn't.
+    for (x, y, bent) in [
+        ("0.2,0.8", "0.2,0.8", true),
+        ("0,0.8", "0,0.8", true),
+        ("0,1", "0,1", false),
+        ("0.5", "0.2", false),
+        ("0.5", "0.2,0.6,0.7", false),
+        ("0,1", "0.5", false),
+        ("", "", false),
+    ] {
+        let curve = curve("Y").replace("0,0.5,1", x).replace('Y', y);
+        let (_, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve));
+        assert_eq!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), bent, "{x:?} {y:?}: {:?}", report.notes);
+    }
+    // No range: every value at the first size.
+    let (l, _) = read("marker", "size", field, &range("3", "1", "0", "").replace(r#"value="110""#, r#"value="10""#));
+    close(&mm(&l), &[1.0, 1.0, 1.0, 1.0, 3.0]);
+    // Whatever its exponent, and for a range as narrow as QGIS takes for none.
+    for max in ["10", "5", "10.0000000000000004"] {
+        let (l, _) = read("marker", "size", field, &range("0", "-1", "3", "").replace(r#"value="110""#, &format!(r#"value="{max}""#)));
+        close(&mm(&l), &[1.0, 1.0, 1.0, 1.0, 0.0]);
+    }
+    // A value that isn't a number keeps the marker's own size; only a null takes the assistant's.
+    let mixed = r#"<Option name="expression" type="QString" value="CASE WHEN &quot;pop&quot; = 35 THEN 'abc' ELSE &quot;pop&quot; END"/><Option name="type" type="int" value="3"/>"#;
+    let (l, _) = read("marker", "size", mixed, &range("0", "0.57", "2", ""));
+    close(&mm(&l), &[1.0, 3.0, 7.736_167_9, 11.0, 0.0]);
+    // An angle's assistant turns by the scaled value, not by the field.
+    let turned: String =
+        [("exponent", "2"), ("maxOutput", "50"), ("maxValue", "10"), ("minOutput", "5"), ("minValue", "0"), ("nullOutput", "7")]
+            .iter()
+            .map(|(k, v)| number(k, v))
+            .collect();
+    let turned = format!(
+        r#"<Option name="transformer" type="Map"><Option name="d" type="Map">{turned}</Option><Option name="t" type="int" value="0"/></Option>"#
+    );
+    let (l, report) = read("marker", "angle", field, &turned);
+    assert!(l.marker_rotation.is_none() && report.notes.is_empty(), "{:?}", report.notes);
+    let s = l.styler(None);
+    close(&[0, 1, 4].map(|r| f64::from(s.marker_turn(r))), &[16.25, 50.0, 7.0]);
+    // A colour ramp's isn't read: said, not drawn by the field's own values.
+    let ramp = r#"<Option name="transformer" type="Map"><Option name="d" type="Map"/><Option name="t" type="int" value="2"/></Option>"#;
+    let (l, report) = read("marker", "fillColor", field, ramp);
+    assert!(l.symbol_by.is_empty() && report.notes.iter().any(|n| n.text.contains("data-defined symbol settings")), "{:?}", report.notes);
 }

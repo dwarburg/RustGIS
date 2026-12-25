@@ -166,7 +166,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             let typed = st.crs.trim().to_string();
             let crs = match typed.as_str() {
                 "" => Ok(None),
-                c => Crs::parse(c).map(Some),
+                c => Crs::parse_typed(c).map(Some),
             };
             let raster = crs.map_err(|e| e.to_string()).and_then(|crs| {
                 let store = st.store.as_ref().ok_or("the store is gone")?;
@@ -190,7 +190,8 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                     let mut p = json!({"url": root, "variable": sel.variable, "index": index, "ran": id, "name": name});
                     // The system typed for a store that doesn't say: the layer keeps it for its
                     // series, as a folder's slice does.
-                    if !typed.is_empty() {
+                    let store = app.ui.zarr.store.as_ref();
+                    if !typed.is_empty() && store.is_some_and(|s| zarr::grid_crs(s, &sel.variable).is_none()) {
                         p["crs"] = json!(typed);
                     }
                     // A failure here (the read handed over, then refused) is said in the dialog.
@@ -278,11 +279,20 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         let r = ui.add(egui::TextEdit::singleline(&mut app.ui.zarr.address).hint_text("https://…/store.zarr").desired_width(380.0));
         go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         #[cfg(not(target_arch = "wasm32"))]
-        if ui.button(crate::tl!("Folder…")).clicked()
-            && let Some(d) = crate::filedialog::FileDialog::new().pick_folder()
-        {
-            app.ui.zarr.address = d.display().to_string();
-            go = true;
+        if ui.button(crate::tl!("Folder…")).clicked() {
+            let opened = app.dialogs.opened;
+            let _ = app.ask_folder(None, move |app, picked| {
+                if let Some(d) = picked {
+                    if app.dialogs.open != Some("zarr") || app.dialogs.opened != opened {
+                        crate::stale_pick(app, crate::tl!("the Zarr dialog"));
+                        return Ok(Value::Null);
+                    }
+                    app.ui.zarr.address = d;
+                    app.ui.zarr.title = None;
+                    connect(app);
+                }
+                Ok(Value::Null)
+            });
         }
         go |= ui.add_enabled(!app.ui.zarr.busy(), egui::Button::new(crate::tl!("Connect"))).clicked();
     });
@@ -314,7 +324,8 @@ pub fn picker(app: &mut RustGisApp, ui: &mut egui::Ui) {
         });
     }
     if let Some(e) = &app.ui.zarr.error {
-        ui.label(egui::RichText::new(e).color(ui.visuals().error_fg_color));
+        let red = ui.visuals().error_fg_color;
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(red));
     }
     let Some(info) = app.ui.zarr.info.clone() else { return };
     let vars: Vec<Value> = info["variables"].as_array().cloned().unwrap_or_default();
@@ -558,7 +569,7 @@ mod tests {
             poll(&mut app, &egui::Context::default());
             assert_eq!(app.ui.zarr.error, None, "{def}");
             let layer = app.session.map().layers.first().unwrap();
-            let raster = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+            let raster = layer.raster.as_ref().unwrap().preview_ok("test fixture").unwrap();
             assert_eq!(raster.bands[0].data, [1.0, 2.0, 3.0, 4.0], "{def}");
             match expected {
                 Some(expected) => assert_eq!(raster.crs, expected, "{def}"),
@@ -626,9 +637,9 @@ mod tests {
             let shifts = notices.iter().filter(|n| n.text.contains("isn't applied") || n.text.contains("has no conversion")).count();
             let own = notices.iter().filter(|n| n.text.contains("the definition's")).count();
             assert_eq!((said, shifts, own), (expected, expected, typed_said), "{attrs} {typed}: {notices:?}");
-            // The typed system goes with the layer, for its series.
+            // The typed system goes with the layer, for its series, when the store gives none.
             let kept = app.session.map().layers.first().and_then(|l| l.raster.as_ref()).and_then(|r| r.crs.clone());
-            assert_eq!(kept.as_deref(), Some(typed).filter(|t| !t.is_empty()), "{attrs} {typed}");
+            assert_eq!(kept.as_deref(), Some(typed).filter(|t| !t.is_empty() && attrs == json!({})), "{attrs} {typed}");
         }
     }
 }

@@ -5,7 +5,7 @@ use rustgis_data::time::{self, Unit};
 use rustgis_map::time::{TimeBinding, TimeSlider, field_span, time_fields};
 use serde_json::{Value, json};
 
-use super::{b, f, need_feature_layer, ps, uint};
+use super::{b, f, field_param, need_feature_layer, ps, uint};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// The window presets: steps before and after the current one, and whether it is cumulative.
@@ -17,6 +17,20 @@ pub(super) const MAX_FRAMES: usize = 2000;
 /// The most pixels an export renders over all its frames (it blocks while it runs): 300 frames
 /// at 1280 × 720, or 2000 at about 500 × 300.
 pub(super) const MAX_PIXELS: f64 = 3.0e8;
+
+/// The number `key` of an animation export named `what`, `default` when it isn't given. One outside
+/// its range, or one that isn't a number, is refused, naming the range, as the raster style commands
+/// refuse theirs (#4284): set to the nearer end, the frames would not be what was asked for (#4600).
+pub(super) fn in_range(p: &Value, what: &str, key: &str, default: f64, (least, most): (f64, f64), unit: &str) -> Result<f64, String> {
+    let given = match p.get(key) {
+        None | Some(Value::Null) => return Ok(default),
+        Some(v) => v,
+    };
+    match f(p, key) {
+        Some(v) if (least..=most).contains(&v) => Ok(v),
+        v => Err(format!("{key} {}: {what} takes {least} to {most} {unit}", v.map_or_else(|| given.to_string(), |v| v.to_string()))),
+    }
+}
 
 /// The map has a time slider.
 fn need_slider(s: &Session) -> Option<&'static str> {
@@ -84,7 +98,7 @@ pub fn commands() -> Vec<C> {
         C::new("time.export", "Export Time Animation", "View › Time", export).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .when(need_slider)
-            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "width"?, "height"?: px, "speed"?: milliseconds a frame shows for (default: the slider's), "from"?, "to"?: dates (default: the whole span)}"#),
+            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "width"?: px (64 to 1920, 640 by default), "height"?: px (64 to 1080, 400 by default), "speed"?: milliseconds a GIF's frame shows for (16 to 60000; default: the slider's), "from"?, "to"?: dates (default: the whole span)} (a size or speed outside its range is refused)"#),
     ]
 }
 
@@ -142,7 +156,7 @@ fn unit(p: &Value) -> Result<Option<Unit>, String> {
 fn bind(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
-    let field = match ps(p, "field").map(str::trim).filter(|x| !x.is_empty()) {
+    let field = match field_param(p, "field")?.map(str::trim).filter(|x| !x.is_empty()) {
         Some(fname) => {
             l.dataset.field_index(fname).ok_or_else(|| format!("no field '{fname}'"))?;
             fname.to_string()
@@ -269,13 +283,19 @@ struct ExportFrames {
     steps: Vec<f64>,
     width: f64,
     height: f64,
+    /// The milliseconds a GIF's frame shows for.
+    speed: u32,
 }
 
-/// Selects date-filtered steps and dimensions within the executor's frame and pixel budgets.
+/// Selects date-filtered steps and dimensions within the executor's frame and pixel budgets, and
+/// the speed; a size or speed outside its range is refused ([`in_range`]).
 fn export_frames(map: &rustgis_map::Map, p: &Value) -> Result<ExportFrames, String> {
-    let (w, h) = (f(p, "width").unwrap_or(640.0).clamp(64.0, 1920.0), f(p, "height").unwrap_or(400.0).clamp(64.0, 1080.0));
+    let number = |key, default, range, unit| in_range(p, "Export Time Animation", key, default, range, unit);
+    let w = number("width", 640.0, (64.0, 1920.0), "pixels")?;
+    let h = number("height", 400.0, (64.0, 1080.0), "pixels")?;
     let (from, to) = (date(p, "from")?, date(p, "to")?);
     let saved = map.time.clone().ok_or("the time slider is off")?;
+    let speed = number("speed", f64::from(saved.speed_ms), (16.0, 60_000.0), "milliseconds a frame")? as u32;
     let steps: Vec<f64> = saved.steps().into_iter().filter(|t| from.is_none_or(|a| *t >= a) && to.is_none_or(|z| *t <= z)).collect();
     if steps.is_empty() {
         return Err("no step falls between from and to".into());
@@ -284,7 +304,7 @@ fn export_frames(map: &rustgis_map::Map, p: &Value) -> Result<ExportFrames, Stri
     if steps.len() > MAX_FRAMES || steps.len() as f64 * w * h > MAX_PIXELS {
         return Err(format!("{} frames at {w:.0} × {h:.0} is too many; narrow from and to, or lower the size", steps.len()));
     }
-    Ok(ExportFrames { saved, steps, width: w, height: h })
+    Ok(ExportFrames { saved, steps, width: w, height: h, speed })
 }
 
 /// Resolves only bounded tile/slider copies with the same date owner that each real frame uses.
@@ -345,8 +365,15 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
     if !gif && !lower.ends_with(".zip") {
         return Err("path must end in .gif (an animation) or .zip (PNG frames)".into());
     }
-    let ExportFrames { saved, steps, width: w, height: h } = export_frames(s.map(), p)?;
-    let speed = f(p, "speed").map_or(saved.speed_ms, |x| x.clamp(16.0, 60_000.0) as u32);
+    let ExportFrames { saved, steps, width: w, height: h, speed } = export_frames(s.map(), p)?;
+    // Its steps keep the view: all frames hold as much of it (#4600).
+    let middle = super::share::middle_only(
+        "The time animation",
+        &format!("{w:.0} × {h:.0} frames"),
+        "they show",
+        super::share::view_held(s.map().camera, s.view_size, Some(w), Some(h)),
+        false,
+    );
     // Each frame shows the view's extent, as Export Map does. The slider comes back however the
     // frames end (an error, or a panic the session catches).
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -365,7 +392,11 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
     // The step it is back at, read here: a command after the export may read the layer.
     super::zarr::follow_time_now(s);
     let bytes = made.map_err(|payload| crate::bug("Exporting the time steps", payload.as_ref()))??;
-    rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+    rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
+    // Said of a file written.
+    if let Some(note) = middle {
+        s.say(note);
+    }
     s.retain_written_notices(written);
     Ok(json!({"path": path, "frames": steps.len(), "bytes": bytes.len()}))
 }
@@ -392,7 +423,8 @@ pub(super) fn animate(_: usize, _: Option<u32>, _: impl FnMut(usize) -> Result<V
 
 /// Renders the map `n` times at `(width, height, dpi)`, after `go` set the session up for each
 /// frame (a time step): the animation [`animate`] writes. What the frames said of their cast
-/// shadows is said once, about `what`, not once a frame.
+/// shadows is said once, about `what`, not once a frame. With Lock on and no lock held, the first
+/// frame's labels hold for the rest, and the map is left without one: the user saw none of them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn frames(
     s: &mut Session,
@@ -402,18 +434,20 @@ pub(super) fn frames(
     gif: Option<u32>,
     mut go: impl FnMut(&mut Session, usize),
 ) -> Result<Vec<u8>, String> {
-    super::share::saying_shadows(s, what, |s| {
-        animate(n, gif, |i| {
-            go(s, i);
-            // Natively the frame (through rustgis_render::render_complete) fetches the tiles it
-            // lacks and waits for them before it draws: dated tile layers have this step's
-            // address by now, so each frame shows its own date's imagery.
-            let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(dpi))?;
-            // What this frame's file left out, said while its header is surely in (a cleared
-            // tile cache could drop it before the export ends): the slider moves on before the
-            // command's own landing check.
-            s.notice_landed_rasters();
-            Ok(png)
+    super::share::keeping_label_lock(s, |s| {
+        super::share::saying_shadows(s, what, |s| {
+            animate(n, gif, |i| {
+                go(s, i);
+                // Natively the frame (through rustgis_render::render_complete) fetches the tiles it
+                // lacks and waits for them before it draws: dated tile layers have this step's
+                // address by now, so each frame shows its own date's imagery.
+                let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(dpi))?;
+                // What this frame's file left out, said while its header is surely in (a cleared
+                // tile cache could drop it before the export ends): the slider moves on before the
+                // command's own landing check.
+                s.notice_landed_rasters();
+                Ok(png)
+            })
         })
     })
 }

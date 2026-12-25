@@ -2,7 +2,7 @@
 //! several in one feature, clean shapes, selections, attributes and CRS, field-name collisions,
 //! non-finite coordinates, the work bound, and input read by the real readers.
 use rustgis_analysis::{Inputs, Output, ToolResult};
-use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value};
+use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value, ValueRef};
 use serde_json::json;
 
 struct Layer {
@@ -52,7 +52,7 @@ fn dataset(r: &ToolResult) -> &Dataset {
 }
 fn text(ds: &Dataset, row: usize, field: &str) -> String {
     match ds.value(row, ds.field_index(field).unwrap()) {
-        Value::Text(t) => t.clone(),
+        ValueRef::Text(t) => t.to_string(),
         v => panic!("{field} is {v:?}"),
     }
 }
@@ -257,13 +257,9 @@ fn attributes_crs_ids_and_names_are_kept() {
     l.ds.crs = Some(rustgis_data::raster::Crs::Epsg(2180));
     l.ds.crs_incomplete = true;
     l.ds.zm_dropped = true;
-    l.ds.features.push_row(Feature {
-        id: 41,
-        geometry: Some(poly(&[SQUARE])),
-        attrs: vec![Value::Text("ok".into()), Value::Float(1.5), Value::Int(1)],
-    });
+    l.ds.features.push_row(Feature::new(41, Some(poly(&[SQUARE])), vec![Value::Text("ok".into()), Value::Float(1.5), Value::Int(1)]));
     // A short row: its missing value is null.
-    l.ds.features.push_row(Feature { id: 42, geometry: Some(poly(&[BOWTIE])), attrs: vec![Value::Text("bad".into()), Value::Float(2.5)] });
+    l.ds.features.push_row(Feature::new(42, Some(poly(&[BOWTIE])), vec![Value::Text("bad".into()), Value::Float(2.5)]));
     let named = |output: Option<&str>| {
         let mut p = json!({"input": "input"});
         if let Some(o) = output {
@@ -494,7 +490,7 @@ fn long_lists_of_problems_are_cut_with_a_count() {
 #[test]
 fn extra_attribute_values_are_reported() {
     let mut l = layer(GeometryType::Polygon);
-    l.ds.features.push_row(Feature { id: 1, geometry: Some(poly(&[BOWTIE])), attrs: vec![Value::Text("a".into()), Value::Int(9)] });
+    l.ds.features.push_row(Feature::new(1, Some(poly(&[BOWTIE])), vec![Value::Text("a".into()), Value::Int(9)]));
     let r = run(&l);
     let ds = dataset(&r);
     assert_eq!(ds.features[0].attrs.len(), 3);
@@ -510,7 +506,7 @@ fn unusable_input_is_an_error() {
     let e = rustgis_analysis::run("checkGeometry", &table, &json!({"input": "input"})).unwrap_err();
     assert_eq!(e, "Check Geometry needs a layer with geometry: 'input' is a table");
     let e = rustgis_analysis::run("checkGeometry", &table, &json!({"input": "nope"})).unwrap_err();
-    assert_eq!(e, "no layer named 'nope'");
+    assert_eq!(e, "[error.layer-not-found] no layer named 'nope'");
     assert!(rustgis_analysis::run("checkGeometry", &table, &json!({})).is_err());
 }
 

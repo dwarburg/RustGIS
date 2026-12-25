@@ -93,7 +93,7 @@ fn convert_row(
                 }
             }
             if !parts.is_empty() {
-                out.push_next(Some(Geometry::Line(parts)), f.values().cloned().collect());
+                out.push_next(Some(Geometry::Line(parts)), f.values().map(|v| v.to_value()).collect());
             }
         }
         (Conversion::PolygonToLine, _) => {
@@ -108,7 +108,7 @@ fn convert_row(
             }
             let a = Coord::new(e.min_x, e.min_y);
             let ring = vec![a, Coord::new(e.max_x, e.min_y), Coord::new(e.max_x, e.max_y), Coord::new(e.min_x, e.max_y), a];
-            out.push_next(Some(Geometry::Polygon(vec![vec![ring]])), f.values().cloned().collect());
+            out.push_next(Some(Geometry::Polygon(vec![vec![ring]])), f.values().map(|v| v.to_value()).collect());
         }
     }
     Ok(())
@@ -119,6 +119,7 @@ fn converted_dataset(ds: &Dataset, p: &Json, suffix: &str, kind: GeometryType) -
     let mut out = copy_schema(ds, out_name(p, format!("{}_{suffix}", ds.name)), kind);
     out.crs = ds.crs;
     out.crs_incomplete = ds.crs_incomplete;
+    out.polygon_on_left = ds.polygon_on_left;
     out.zm_dropped = ds.zm_dropped;
     out
 }
@@ -180,7 +181,7 @@ fn check_segment_room(n: usize, need: u64, has_room: impl FnOnce(u64) -> bool) -
 fn segment_feature<'a>(
     id: u64,
     pair: &[Coord],
-    own: impl IntoIterator<Item = &'a Value>,
+    own: impl IntoIterator<Item = rustgis_data::ValueRef<'a>>,
     width: usize,
 ) -> Result<Feature, TryReserveError> {
     let mut coords = Vec::new();
@@ -194,7 +195,7 @@ fn segment_feature<'a>(
 }
 
 /// Copies schema-width attributes fallibly, including text, and pads missing values with null.
-fn clone_attrs<'a>(own: impl IntoIterator<Item = &'a Value>, width: usize) -> Result<Vec<Value>, TryReserveError> {
+fn clone_attrs<'a>(own: impl IntoIterator<Item = rustgis_data::ValueRef<'a>>, width: usize) -> Result<Vec<Value>, TryReserveError> {
     let mut attrs = Vec::new();
     attrs.try_reserve_exact(width)?;
     for v in own.into_iter().take(width) {
@@ -205,7 +206,8 @@ fn clone_attrs<'a>(own: impl IntoIterator<Item = &'a Value>, width: usize) -> Re
 }
 
 /// Splits without duplicating an unbounded attribute payload blindly: count once, probe the
-/// browser's output memory, and reserve the final list once. Native overcommit remains OS-managed.
+/// browser's output memory, and stream each segment into the output layer fallibly. Native
+/// overcommit remains OS-managed.
 pub(super) fn split(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     if ds.geometry_type != GeometryType::Polyline {
@@ -221,8 +223,9 @@ pub(super) fn split(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let no_memory = |e: TryReserveError| format!("Split Line At Vertices: not enough memory for {n} segments: {e}");
     crate::control::begin(n);
     crate::control::check()?;
-    let mut segments = Vec::new();
-    segments.try_reserve_exact(n).map_err(no_memory)?;
+    // Each segment goes into the output layer as it is made, each part of the layer packed as it
+    // fills (as a reader's are), so the segments are never held as rows whole.
+    let mut segments = rustgis_data::Features::default();
     let mut pace = crate::control::Pace::default();
     for f in features() {
         crate::control::check()?;
@@ -233,9 +236,8 @@ pub(super) fn split(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             }
             let id =
                 u64::try_from(segments.len()).ok().and_then(|n| n.checked_add(1)).ok_or("Split Line At Vertices: too many segments")?;
-            match segment_feature(id, pair, f.values(), ds.fields.len()) {
-                Ok(feature) => {
-                    segments.push(feature);
+            match segment_feature(id, pair, f.values(), ds.fields.len()).and_then(|feature| segments.try_push_row(feature)) {
+                Ok(()) => {
                     crate::control::advance(1);
                 }
                 Err(e) => {
@@ -246,7 +248,7 @@ pub(super) fn split(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
     let mut out = converted_dataset(ds, p, "Segments", GeometryType::Polyline);
-    out.features = segments.into();
+    out.features = segments;
     finish(out, skipped, "Split Line At Vertices")
 }
 
@@ -337,7 +339,7 @@ fn finish(out: Dataset, skipped: usize, tool: &str) -> Result<ToolResult, String
             text: format!("{tool}: skipped {skipped} empty or degenerate features/parts"),
         }]
     };
-    Ok(ToolResult { losses, output: Output::Layer(out), messages: Vec::new() })
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: Vec::new() })
 }
 
 /// Hashes exact coordinates, normalizing signed zero to match coordinate equality.
@@ -620,16 +622,11 @@ mod tests {
     /// tested without allocating a huge output or relying on a real browser OOM.
     #[test]
     fn split_estimates_repeated_text_and_refuses_unavailable_memory() {
-        let features: rustgis_data::Features = vec![Feature {
-            id: 1,
-            geometry: Some(Geometry::Line(vec![vec![
-                Coord::new(0.0, 0.0),
-                Coord::new(1.0, 0.0),
-                Coord::new(2.0, 0.0),
-                Coord::new(3.0, 0.0),
-            ]])),
-            attrs: vec![Value::Text("x".repeat(4096))],
-        }]
+        let features: rustgis_data::Features = vec![Feature::new(
+            1,
+            Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(2.0, 0.0), Coord::new(3.0, 0.0)]])),
+            vec![Value::Text("x".repeat(4096))],
+        )]
         .into();
         let (n, need, skipped) = size_segments(features.rows(), 1, true).unwrap();
         assert_eq!((n, skipped), (3, 0));

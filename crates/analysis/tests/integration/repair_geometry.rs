@@ -5,7 +5,7 @@
 //! Shapefile readers, today's result where another rule for what is inside would differ, and the
 //! PostGIS manual's ST_MakeValid examples. Every repaired geometry passes Check Geometry.
 use rustgis_analysis::{Inputs, Output, ToolResult};
-use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value};
+use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value, ValueRef};
 use serde_json::json;
 
 struct Layer {
@@ -55,7 +55,7 @@ fn dataset(r: &ToolResult) -> &Dataset {
 }
 fn text(ds: &Dataset, row: usize, field: &str) -> String {
     match ds.value(row, ds.field_index(field).unwrap()) {
-        Value::Text(t) => t.clone(),
+        ValueRef::Text(t) => t.to_string(),
         v => panic!("{field} is {v:?}"),
     }
 }
@@ -725,19 +725,11 @@ fn attributes_crs_ids_and_names_are_kept() {
     l.ds.crs = Some(rustgis_data::raster::Crs::Epsg(2180));
     l.ds.crs_incomplete = true;
     l.ds.zm_dropped = true;
-    l.ds.features.push_row(Feature {
-        id: 41,
-        geometry: Some(poly(&[SQUARE])),
-        attrs: vec![Value::Text("ok".into()), Value::Float(1.5), Value::Int(1)],
-    });
+    l.ds.features.push_row(Feature::new(41, Some(poly(&[SQUARE])), vec![Value::Text("ok".into()), Value::Float(1.5), Value::Int(1)]));
     // A short row: its missing value is null.
-    l.ds.features.push_row(Feature { id: 42, geometry: Some(poly(&[BOWTIE])), attrs: vec![Value::Text("bad".into()), Value::Float(2.5)] });
+    l.ds.features.push_row(Feature::new(42, Some(poly(&[BOWTIE])), vec![Value::Text("bad".into()), Value::Float(2.5)]));
     // A long row: its extra value is left out, and said so.
-    l.ds.features.push_row(Feature {
-        id: 7,
-        geometry: None,
-        attrs: vec![Value::Text("none".into()), Value::Null, Value::Int(3), Value::Int(9)],
-    });
+    l.ds.features.push_row(Feature::new(7, None, vec![Value::Text("none".into()), Value::Null, Value::Int(3), Value::Int(9)]));
     let named = |output: Option<&str>| {
         let mut p = json!({"input": "input"});
         if let Some(o) = output {
@@ -801,7 +793,10 @@ fn empty_layers_tables_and_unknown_layers() {
     let table = Layer { ds: Dataset::new("input", GeometryType::None, vec![]), selected: vec![] };
     let e = rustgis_analysis::run("repairGeometry", &table, &json!({"input": "input"})).unwrap_err();
     assert_eq!(e, "Repair Geometry needs a layer with geometry: 'input' is a table");
-    assert_eq!(rustgis_analysis::run("repairGeometry", &table, &json!({"input": "nope"})).unwrap_err(), "no layer named 'nope'");
+    assert_eq!(
+        rustgis_analysis::run("repairGeometry", &table, &json!({"input": "nope"})).unwrap_err(),
+        "[error.layer-not-found] no layer named 'nope'"
+    );
 }
 
 /// The distance from `c` to the segment `a`–`b`.

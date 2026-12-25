@@ -152,8 +152,9 @@ pub(crate) fn write_kml_of<'a>(
     out: &mut impl Write,
 ) -> crate::Result<()> {
     start_kml(ds, out)?;
-    write_kml_rows(ds, rows, name_field, out)?;
-    finish_kml(out)
+    let mut named = false;
+    write_kml_rows(ds, rows, name_field, &mut named, out)?;
+    finish_kml(ds, named, out)
 }
 
 pub(crate) fn start_kml(ds: &Dataset, out: &mut impl Write) -> crate::Result<()> {
@@ -164,25 +165,22 @@ pub(crate) fn start_kml(ds: &Dataset, out: &mut impl Write) -> crate::Result<()>
     )?;
     write_xml(out, &ds.name, false)?;
     out.write_all(b"</name>\n")?;
-    // Declare columns independently of populated values, so all-null columns survive a read.
-    out.write_all(b"<Schema id=\"fields\">")?;
     for field in &ds.fields {
         crate::progress::check()?;
         check_xml(&field.name, "KML", || format!("{}, field name '{}'", ds.name, field.name.escape_debug()))?;
-        // ExtendedData's Data/value entries are text. Keep their inferred-reader behavior;
-        // a 64-bit integer must not be mislabeled as KML's 32-bit int type.
-        out.write_all(b"<SimpleField name=\"")?;
-        write_xml(out, &field.name, true)?;
-        out.write_all(b"\" type=\"string\"/>")?;
     }
-    out.write_all(b"</Schema>\n")?;
     Ok(())
 }
 
+/// The placemarks of `rows`. The document's first one also names the fields it has no value for, in
+/// `Data` without a `value`, so a column that is null throughout survives a read; `named` is whether
+/// one has. Not a `Schema`: with one, GDAL reads only the `Data` whose name it declares, and never a
+/// name GDAL itself changes, such as `Shape.STArea()`.
 pub(crate) fn write_kml_rows<'a>(
     ds: &Dataset,
     rows: impl Iterator<Item = Row<'a>>,
     name_field: Option<usize>,
+    named: &mut bool,
     out: &mut impl Write,
 ) -> crate::Result<()> {
     // KML's description is text. Other types and differently-cased columns stay in
@@ -193,7 +191,7 @@ pub(crate) fn write_kml_rows<'a>(
         let Some(g) = f.geometry.as_deref() else { continue };
         let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| f.value(fi).file_text());
         let description = match description.map(|fi| f.value(fi)) {
-            Some(crate::Value::Text(text)) => Some(text),
+            Some(crate::ValueRef::Text(text)) => Some(text),
             _ => None,
         };
         let data = || ds.fields.iter().zip(f.values()).filter(|(_, v)| !v.is_null());
@@ -203,7 +201,7 @@ pub(crate) fn write_kml_rows<'a>(
         }
         for (fd, v) in data() {
             // Only text can hold what XML can't.
-            if let crate::Value::Text(text) = v {
+            if let crate::ValueRef::Text(text) = v {
                 check_xml(text, "KML", || {
                     if fd.name == "description" && fd.ty == crate::FieldType::Text {
                         feature_place(&ds.name, f.id, "description")
@@ -233,6 +231,13 @@ pub(crate) fn write_kml_rows<'a>(
             write_xml(out, &v.file_text(), false)?;
             out.write_all(b"</value></Data>")?;
         }
+        if !std::mem::replace(named, true) {
+            for (_, fd) in ds.fields.iter().enumerate().filter(|&(i, _)| f.value(i).is_null()) {
+                out.write_all(b"<Data name=\"")?;
+                write_xml(out, &fd.name, true)?;
+                out.write_all(b"\"/>")?;
+            }
+        }
         out.write_all(b"</ExtendedData>")?;
         write_kml_geometry(out, g)?;
         out.write_all(b"</Placemark>\n")?;
@@ -240,7 +245,18 @@ pub(crate) fn write_kml_rows<'a>(
     Ok(())
 }
 
-pub(crate) fn finish_kml(out: &mut impl Write) -> crate::Result<()> {
+/// Ends the document. One without a placemark, where nothing has `named` the fields, names them in a
+/// `Schema`: it has no `Data` for GDAL to leave out.
+pub(crate) fn finish_kml(ds: &Dataset, named: bool, out: &mut impl Write) -> crate::Result<()> {
+    if !named {
+        out.write_all(b"<Schema id=\"fields\">")?;
+        for field in &ds.fields {
+            out.write_all(b"<SimpleField name=\"")?;
+            write_xml(out, &field.name, true)?;
+            out.write_all(b"\" type=\"string\"/>")?;
+        }
+        out.write_all(b"</Schema>\n")?;
+    }
     out.write_all(b"</Document></kml>\n")?;
     Ok(())
 }
@@ -984,12 +1000,12 @@ mod tests {
     fn wkt_csv_formula_guard_matches_csv() {
         for guarded in ["=SUM(A1)", "@cmd", "\t=1", "\r+1", "+Inf", "-NaN", "+0123", "-007", "+1234567890123456", "-1234567890123456"] {
             let value = Value::Text(guarded.into());
-            let (guard, text) = crate::io::csv_cell(&value);
+            let (guard, text) = crate::io::csv_cell(value.view());
             assert_eq!(format!("{guard}{text}"), format!("'{guarded}"), "{guarded:?}");
         }
         for plain in ["-12.5", "+42", "-0.5", "Paris"] {
             let value = Value::Text(plain.into());
-            let (guard, text) = crate::io::csv_cell(&value);
+            let (guard, text) = crate::io::csv_cell(value.view());
             assert_eq!(format!("{guard}{text}"), plain, "{plain:?}");
         }
         // Formula-like headers (`=1+1`, `=HYPERLINK(...)`, `+0123`) are apostrophe-guarded on

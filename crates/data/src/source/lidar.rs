@@ -1,4 +1,4 @@
-//! LiDAR point clouds (LAS, LAZ, COPC) as a source: an evenly spread sample of the file's points is
+//! LiDAR point clouds (LAS, LAZ, COPC, and a virtual point cloud listing them) as a source: an evenly spread sample of the file's points is
 //! read once ([`crate::lidar`]), and views are answered from it, so projects save the file's path
 //! rather than its points. The original point count is retained so a display sample cannot be
 //! materialized as a complete cloud.
@@ -44,9 +44,15 @@ impl LidarSource {
         Self::from_read(crate::lidar::read_sample(std::io::Cursor::new(bytes), name, crs)?)
     }
 
+    /// Opens the tiles a virtual point cloud lists as one cloud ([`crate::vpc`]), with the colour
+    /// fields when `colours` (a saved layer that had them) though no tile has colours now.
+    pub fn open_vpc(path: &Path, name: &str, crs: Option<Crs>, colours: bool) -> Result<LidarSource> {
+        Self::from_read(crate::vpc::read(path, name, crs, colours)?)
+    }
+
     /// Keeps the file count separate from its retained display sample.
     fn from_read(cloud: crate::lidar::Cloud) -> Result<LidarSource> {
-        let crate::lidar::Cloud { ds, report, count, places } = cloud;
+        let crate::lidar::Cloud { ds, report, count, places, .. } = cloud;
         let crs = ds.coord_crs();
         let Dataset { name, geometry_type, fields, features, .. } = ds;
         // The extent in longitude/latitude, from the places that have one there.
@@ -145,6 +151,7 @@ impl FeatureSource for LidarSource {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
+            every_row: None,
         })
     }
 }

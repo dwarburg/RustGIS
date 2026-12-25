@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use rustgis_data::source::{Batch, Request, parquet::Vectors};
-use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, RowRef, Value};
+use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, RowRef, Value, ValueRef};
 use rustgis_geom::{Coord, Extent};
 use serde_json::{Value as Json, json};
 
@@ -284,12 +284,12 @@ fn year_of(t: i64) -> i32 {
 
 /// The year of an index row, from its `datetime`: a timestamp column, read as date-times since
 /// native dates (#1894), and before them as a number since 1970 or as text.
-fn aef_year(v: &Value) -> Option<i32> {
+fn aef_year(v: ValueRef<'_>) -> Option<i32> {
     match v {
-        Value::DateTime(t) => i32::try_from(t.date().ymd().0).ok(),
-        Value::Date(d) => i32::try_from(d.ymd().0).ok(),
-        Value::Int(t) => Some(year_of(*t)),
-        Value::Text(t) => t.get(..4).and_then(|y| y.parse().ok()),
+        ValueRef::DateTime(t) => i32::try_from(t.date().ymd().0).ok(),
+        ValueRef::Date(d) => i32::try_from(d.ymd().0).ok(),
+        ValueRef::Int(t) => Some(year_of(t)),
+        ValueRef::Text(t) => t.get(..4).and_then(|y| y.parse().ok()),
         _ => None,
     }
 }
@@ -968,10 +968,12 @@ mod tests {
                 Coord::new(x, 40.0),
             ]]]
         };
-        let row = |x: f64, ms: i64, href: &str| Feature {
-            id: 1,
-            geometry: Some(Geometry::Polygon(ring(x))),
-            attrs: vec![Value::Text("1".into()), Value::Int(ms), Value::Text(href.into()), Value::Text("EPSG:32610".into())],
+        let row = |x: f64, ms: i64, href: &str| {
+            Feature::new(
+                1,
+                Some(Geometry::Polygon(ring(x))),
+                vec![Value::Text("1".into()), Value::Int(ms), Value::Text(href.into()), Value::Text("EPSG:32610".into())],
+            )
         };
         let batch = Batch {
             features: vec![
@@ -988,6 +990,7 @@ mod tests {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
+            every_row: None,
         };
         let t = aef_tiles(&fields, &batch, 2021, [-123.0, 40.0, -122.0, 41.0]);
         assert_eq!(t.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["near", "far"]);
@@ -1017,21 +1020,23 @@ mod tests {
             Field::new(AEF_HREF, FieldType::Text),
             Field::new("proj:epsg", FieldType::Text),
         ];
-        let row = |x: f64, year: i32, href: &str| Feature {
-            id: 1,
-            geometry: Some(Geometry::Polygon(vec![vec![vec![
-                Coord::new(x, -21.0),
-                Coord::new(x + 0.8, -21.0),
-                Coord::new(x + 0.8, -20.7),
-                Coord::new(x, -20.7),
-                Coord::new(x, -21.0),
-            ]]])),
-            attrs: vec![
-                Value::Text("1".into()),
-                Value::Int(year_start_ms(year) as i64),
-                Value::Text(href.into()),
-                Value::Text("EPSG:32723".into()),
-            ],
+        let row = |x: f64, year: i32, href: &str| {
+            Feature::new(
+                1,
+                Some(Geometry::Polygon(vec![vec![vec![
+                    Coord::new(x, -21.0),
+                    Coord::new(x + 0.8, -21.0),
+                    Coord::new(x + 0.8, -20.7),
+                    Coord::new(x, -20.7),
+                    Coord::new(x, -21.0),
+                ]]])),
+                vec![
+                    Value::Text("1".into()),
+                    Value::Int(year_start_ms(year) as i64),
+                    Value::Text(href.into()),
+                    Value::Text("EPSG:32723".into()),
+                ],
+            )
         };
         let base = "s3://us-west-2.opendata.source.coop/tge-labs/aef/v1/annual";
         let batch = Batch {
@@ -1055,6 +1060,7 @@ mod tests {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
+            every_row: None,
         };
         let f = aef_series(&fields, &batch, (2017, 2025), [-43.0, -20.9, -42.9, -20.8]);
         assert_eq!((f.series.len(), f.duplicates, f.dropped, f.complete), (2, 1, 0, false));
@@ -1153,8 +1159,8 @@ mod tests {
         batch.complete = true;
         batch.features.clear();
         assert_eq!(found(&fields, &batch, 2024, bbox), Ok((Vec::new(), true).into()));
-        assert_eq!(aef_year(&Value::Date(rustgis_data::Date::from_ymd(2024, 1, 1).unwrap())), Some(2024));
-        assert_eq!(aef_year(&Value::Text("2024-01-01T00:00:00Z".into())), Some(2024));
+        assert_eq!(aef_year(ValueRef::Date(rustgis_data::Date::from_ymd(2024, 1, 1).unwrap())), Some(2024));
+        assert_eq!(aef_year(ValueRef::Text("2024-01-01T00:00:00Z")), Some(2024));
     }
 
     #[test]

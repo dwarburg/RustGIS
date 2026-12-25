@@ -402,7 +402,7 @@ mod desktop {
             getrandom::fill(&mut b).map_err(|e| format!("no random numbers for a temporary folder: {e}"))?;
             let random: String = b.iter().map(|x| format!("{x:02x}")).collect();
             let dir = std::env::temp_dir().join(format!("rustgis-geolens-{}-{random}", std::process::id()));
-            #[cfg_attr(not(unix), allow(unused_mut))]
+            #[cfg_attr(not(unix), expect(unused_mut, reason = "the folder's mode is set on Unix only"))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -438,7 +438,8 @@ mod desktop {
         let path = dir.0.join(&name);
         let full = path.display().to_string();
         let gpkg = crate::cmd::share::gpkg_table(&Value::Null, ext)?;
-        let wrote = crate::cmd::share::write_layer(&plan.layer, &full, &name, None, plan.project_crs, gpkg, None)?;
+        let wrote =
+            crate::cmd::share::write_layer(&plan.layer, &full, &name, None, plan.project_crs, (gpkg, Default::default(), false), None)?;
         if let Some(error) = wrote.answer.get("queryError").and_then(Value::as_str) {
             return Err(format!(
                 "{}: its definition query can't be read ({error}), so every feature would be published: correct or clear the query first (publish.query)",
@@ -647,7 +648,7 @@ mod desktop {
             answer,
             notes,
             diagnostics: Vec::new(),
-            refused_notes: Vec::new(),
+            refused_notes: Default::default(),
             written_path: None,
             download: None,
             then,

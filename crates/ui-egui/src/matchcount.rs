@@ -48,7 +48,7 @@ impl From<Answer> for Shown {
 /// What a count was made for: it holds only while the same layer has the same rows and fields. The
 /// rows are held by their allocation, which any edit, reload, Undo or next view of a streamed
 /// layer ends ([`rustgis_engine::data::Features::allocation_key`]).
-struct Key {
+pub(crate) struct Key {
     layer: String,
     text: String,
     rows: Weak<rustgis_engine::data::Table>,
@@ -59,7 +59,19 @@ struct Key {
 }
 
 impl Key {
-    fn is(&self, text: &str, layer: &str, ds: &Dataset) -> bool {
+    pub(crate) fn of(text: &str, layer: &str, ds: &Dataset) -> Key {
+        Key {
+            layer: layer.to_string(),
+            text: text.to_string(),
+            rows: ds.features.allocation_key(),
+            fields: crate::exprcomplete::fields_key(ds),
+            windowed: ds.windowed,
+            held_in: ds.held_in,
+            geometry_type: ds.geometry_type,
+        }
+    }
+
+    pub(crate) fn is(&self, text: &str, layer: &str, ds: &Dataset) -> bool {
         self.text == text
             && self.layer == layer
             && self.windowed == ds.windowed
@@ -110,7 +122,7 @@ impl Count {
     pub(crate) fn of(&mut self, ctx: &egui::Context, text: &str, layer: &str, ds: &Dataset, off_frame: bool) -> Shown {
         if self.prepare(text, layer, ds) {
             // Reject syntax errors here. Full geometry validation runs with the count.
-            if let Err(error) = query::parse_fields(text, ds) {
+            if let Err(error) = query::parse_fields_with_diagnostics(text, ds) {
                 self.state = Some(State::Done(Answer::Invalid(error)));
             } else {
                 let text = text.to_string();
@@ -138,7 +150,7 @@ impl Count {
             {
                 self.validations += 1;
             }
-            query::parse(text, ds)
+            query::parse_with_diagnostics(text, ds)
         });
         let expr = match parsed {
             Ok(expr) => expr,
@@ -189,15 +201,7 @@ impl Count {
         self.stop = Arc::default();
         self.state = None;
         self.validation = None;
-        self.key = Some(Key {
-            layer: layer.to_string(),
-            text: text.to_string(),
-            rows: ds.features.allocation_key(),
-            fields: crate::exprcomplete::fields_key(ds),
-            windowed: ds.windowed,
-            held_in: ds.held_in,
-            geometry_type: ds.geometry_type,
-        });
+        self.key = Some(Key::of(text, layer, ds));
         true
     }
 
@@ -283,7 +287,7 @@ fn count_between(text: &str, ds: &Dataset, stop: &AtomicBool, between: impl FnMu
     if stop.load(Ordering::Relaxed) {
         return None;
     }
-    let e = match query::parse(text, ds) {
+    let e = match query::parse_with_diagnostics(text, ds) {
         Ok(e) => e,
         Err(e) => return Some(Answer::Invalid(e)),
     };
@@ -325,7 +329,7 @@ mod tests {
     }
 
     /// The count is the number of rows `select` gives, and a clause that doesn't read gives the
-    /// error `select` gives.
+    /// error `select_with_diagnostics` gives.
     #[test]
     fn the_count_is_what_select_gives() {
         let ds = layer(10_000);
@@ -336,11 +340,11 @@ mod tests {
             assert_eq!(query::select(clause, &ds).map(|r| r.len()), Ok(expected), "{clause} by select");
         }
         for bad in ["nope = 1", "", "n >"] {
-            let said = query::select(bad, &ds).map(|r| r.len()).unwrap_err();
+            let said = query::select_with_diagnostics(bad, &ds).map(|r| r.len()).unwrap_err();
             assert_eq!(count(bad, &ds, &never), Some(Answer::Invalid(said.clone())), "{bad:?}");
             assert_eq!(now(bad, &ds), Answer::Invalid(said), "{bad:?} at once");
         }
-        assert_eq!(now("nope = 1", &ds), Answer::Invalid("no field named 'nope'".to_string()));
+        assert_eq!(now("nope = 1", &ds), Answer::Invalid("[error.field-not-found] no field named 'nope'".to_string()));
     }
 
     /// A stop that is set leaves no answer, even for a clause that doesn't read: nothing of a
@@ -446,7 +450,10 @@ mod tests {
         assert_eq!(c.starts, 4);
         assert_eq!(
             c.of(&ctx, "n >", "u", &ds, false),
-            Shown::Invalid("expected a value, found the end".into()),
+            Shown::Invalid(
+                rustgis_engine::data::error::ErrorCode::InvalidExpression
+                    .message("A value is missing at the end of the expression.\n\nexpected a value, found the end of the expression",)
+            ),
             "no count for a clause that doesn't read"
         );
         assert_eq!(c.starts, 4);

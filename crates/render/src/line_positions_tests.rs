@@ -11,16 +11,23 @@ fn curved(line: &[(f32, f32)]) -> Candidate {
     Candidate {
         label: PlacedLabel { x, y, ..label("road", x, None, 0.0) },
         weight: 5,
+        tier: 0.0,
+        rank: Rank::NONE,
         priority: 1.0,
+        box_area: 0.0,
         row: 0,
         remove_duplicates: None,
         marks_point: false,
+        repel: None,
+        ground: None,
         key: (1, 0, 0, 0),
         alternatives: Vec::new(),
         way: None,
         forms: Default::default(),
         lock_form: 0,
+        lock_lines: 0,
         fits: EVERY_FORM,
+        inside: 0,
         line: Some(LinePlaces::default()),
         curves: Some(label_places::Curves::new(
             Arc::new(label_places::CurveSpec {
@@ -374,7 +381,11 @@ fn locked_line_anchors_survive_changes_to_the_visible_stretch() {
     for placement in [LabelPlacement::Parallel, LabelPlacement::Curved] {
         let (mut map, id, view) = map_with_line(true);
         let layer = map.layer_mut(id).unwrap();
-        layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(-3.0, 0.0), Coord::new(3.0, 0.0)]])));
+        layer.dataset.features.set_geometry(
+            0,
+            Some(Geometry::Line(vec![vec![Coord::new(-3.0, 0.0), Coord::new(3.0, 0.0)]])),
+            &mut rustgis_data::ZmDrops::default(),
+        );
         layer.touch_geometry();
         layer.labels.default.placement = placement;
         layer.labels.default.other_positions = true;
@@ -564,7 +575,7 @@ fn a_place_without_a_back_projected_anchor_is_never_locked() {
     c.alternatives = vec![LabelPlace::from((300.0, 100.0))];
     c.line = Some(LinePlaces { anchors: vec![None, Some(Coord::new(2.0, 0.0))], ..Default::default() });
     let placed = place_labels(vec![c.clone()], Vec::new(), 400.0, 200.0, false);
-    assert_eq!(placed.keys, vec![((1, 0, 0, 0), rustgis_map::LockedPlace { place: 1, callout: None })]);
+    assert_eq!(placed.keys, vec![((1, 0, 0, 0), rustgis_map::LockedPlace { place: 1, callout: None, lines: 0 })]);
     assert_eq!(placed.line_anchors, vec![((1, 0, 0, 0), Coord::new(2.0, 0.0))]);
     c.alternatives.clear();
     c.line.as_mut().unwrap().anchors = vec![None];
@@ -579,7 +590,7 @@ fn invalid_straight_slots_keep_their_matching_anchor() {
     c.line = Some(LinePlaces { anchors: vec![Some(Coord::new(0.0, 0.0)), None, Some(Coord::new(2.0, 0.0))], ..Default::default() });
     let blocker = PlacedLabel { y: 100.0, ..label("BLOCKER", 100.0, None, 0.0) };
     let placed = place_labels(vec![c], vec![blocker], 400.0, 200.0, false);
-    assert_eq!(placed.keys, vec![((1, 0, 0, 0), rustgis_map::LockedPlace { place: 2, callout: None })]);
+    assert_eq!(placed.keys, vec![((1, 0, 0, 0), rustgis_map::LockedPlace { place: 2, callout: None, lines: 0 })]);
     assert_eq!(placed.line_anchors, vec![((1, 0, 0, 0), Coord::new(2.0, 0.0))]);
 }
 
@@ -720,7 +731,11 @@ fn an_unplaced_curved_label_sits_off_its_line() {
     map.label_display.show_unplaced = true;
     let layer = map.layer_mut(id).unwrap();
     // A line far shorter than its text: no place along it can take the curve.
-    layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(-0.01, 0.0), Coord::new(0.01, 0.0)]])));
+    layer.dataset.features.set_geometry(
+        0,
+        Some(Geometry::Line(vec![vec![Coord::new(-0.01, 0.0), Coord::new(0.01, 0.0)]])),
+        &mut rustgis_data::ZmDrops::default(),
+    );
     layer.dataset.features.set_value(0, 0, Value::Text("a river named at great length".into()));
     layer.touch_geometry();
     layer.labels.default.placement = LabelPlacement::Curved;

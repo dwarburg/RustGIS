@@ -8,6 +8,7 @@
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
+use crate::xml::{LeftOut, count_elements, left_out_list};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 fn local<'a>(n: &Node<'a, '_>) -> &'a str {
@@ -64,6 +65,17 @@ pub(crate) fn lost_vertices(g: &Geometry) -> usize {
     }
 }
 
+/// The child elements read from a point (`wpt`, `rtept`'s are not: a route is read as a line) and
+/// from a route or track.
+const POINT_ELEMENTS: [&str; 7] = ["name", "ele", "time", "desc", "cmt", "sym", "type"];
+const LINE_ELEMENTS: [&str; 5] = ["name", "desc", "cmt", "type", "number"];
+
+/// Counts, by where they were and their name, the child elements of `n` that aren't in `kept` and
+/// so are left out of what is read: `extensions`, `link`, `hdop` and the like.
+fn count_left_out(n: &Node, place: &'static str, kept: &[&str], left_out: &mut LeftOut) {
+    count_elements(n, place, |c| !kept.contains(&local(c)), left_out);
+}
+
 fn text(v: Option<String>) -> Value {
     v.map(Value::Text).unwrap_or_default()
 }
@@ -83,6 +95,8 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     let mut short_segments = 0usize;
     // Route points without usable coordinates: vertices left out of their route, not features.
     let mut route_points = 0usize;
+    // Details of features that are kept, left out because this reader doesn't read them.
+    let mut left_out = LeftOut::new();
     let point_fields = |extra: &[(&str, FieldType)]| {
         let mut f: Vec<Field> = extra.iter().map(|(n, t)| Field::new(*n, *t)).collect();
         f.extend(["name", "ele", "time", "desc", "cmt", "sym", "type"].iter().map(|n| Field::new(*n, FieldType::Text)));
@@ -94,7 +108,10 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     let mut waypoints = Dataset::new(format!("{name} waypoints"), GeometryType::Point, point_fields(&[]));
     for w in children(&gpx, "wpt") {
         match coord(&w) {
-            Some(c) => waypoints.push_next(Some(Geometry::Point(c)), point_attrs(&w)),
+            Some(c) => {
+                count_left_out(&w, "waypoint", &POINT_ELEMENTS, &mut left_out);
+                waypoints.push_next(Some(Geometry::Point(c)), point_attrs(&w));
+            }
             None => skipped += 1,
         }
     }
@@ -112,10 +129,13 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     };
     let mut routes = Dataset::new(format!("{name} routes"), GeometryType::Polyline, line_fields());
     for r in children(&gpx, "rte") {
-        let (mut pts, mut unplaced) = (Vec::new(), 0usize);
+        let (mut pts, mut placed_pts, mut unplaced) = (Vec::new(), Vec::new(), 0usize);
         for p in children(&r, "rtept") {
             match coord(&p) {
-                Some(c) => pts.push(c),
+                Some(c) => {
+                    pts.push(c);
+                    placed_pts.push(p);
+                }
                 None => unplaced += 1,
             }
         }
@@ -123,6 +143,12 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         if n >= 2 {
             routes.push_next(Some(Geometry::Line(vec![pts])), line_attrs(&r, n));
             route_points += unplaced;
+            let mut route_kept = LINE_ELEMENTS.to_vec();
+            route_kept.push("rtept");
+            count_left_out(&r, "route", &route_kept, &mut left_out);
+            for p in placed_pts {
+                count_left_out(&p, "route point", &[], &mut left_out);
+            }
         } else {
             // Left out whole, said with the routes; its points aren't also a kept route's loss.
             skipped += 1;
@@ -145,6 +171,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
                     skipped += 1;
                     continue;
                 };
+                count_left_out(&p, "track point", &POINT_ELEMENTS, &mut left_out);
                 part.push(c);
                 let mut attrs = vec![Value::Int(ti as i64 + 1), Value::Int(si as i64 + 1)];
                 attrs.extend(point_attrs(&p));
@@ -160,6 +187,13 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         if parts.is_empty() {
             skipped += 1;
         } else {
+            let mut track_kept = LINE_ELEMENTS.to_vec();
+            track_kept.push("trkseg");
+            count_left_out(&t, "track", &track_kept, &mut left_out);
+            // A segment's details are the track's: said only when the track is kept.
+            for seg in children(&t, "trkseg") {
+                count_left_out(&seg, "track segment", &["trkpt"], &mut left_out);
+            }
             tracks.push_next(Some(Geometry::Line(parts)), line_attrs(&t, count));
         }
     }
@@ -220,6 +254,12 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
             report
                 .messages
                 .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, format!("{name}: {route_points} GPX route {what}")));
+        }
+        if !left_out.is_empty() {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedElement,
+                format!("{name}: GPX details this reader doesn't keep were left out: {}", left_out_list(&left_out)),
+            ));
         }
         report.skipped = skipped;
         if skipped > 0 {
@@ -349,6 +389,66 @@ mod tests {
         assert!(report.messages.is_empty(), "{report:?}");
     }
 
+    /// What a point, route or track carries besides what is read is said with its count and
+    /// code: a fitness device's `extensions`, `hdop`, a route point's own name. A file with only
+    /// what is read says nothing.
+    #[test]
+    fn details_this_reader_doesnt_keep_are_said() {
+        let xml = br#"<gpx xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">
+  <wpt lat="1" lon="1"><name>a</name><link href="https://example.com"/><hdop>2</hdop></wpt>
+  <wpt lat="91" lon="1"><extensions><x/></extensions></wpt>
+  <rte><name>r</name><rtept lat="1" lon="1"><name>Turn left</name></rtept><rtept lat="2" lon="2"/></rte>
+  <trk><name>run</name><extensions><x/></extensions><trkseg>
+    <trkpt lat="45" lon="6"><ele>1</ele><extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>120</gpxtpx:hr></gpxtpx:TrackPointExtension></extensions></trkpt>
+    <trkpt lat="45.1" lon="6.1"><extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>125</gpxtpx:hr></gpxtpx:TrackPointExtension></extensions></trkpt>
+  </trkseg></trk>
+</gpx>"#;
+        let layers = read("run.gpx", xml).unwrap();
+        let report = &layers[0].1;
+        let notes: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedElement)).collect();
+        assert_eq!(notes.len(), 1, "{report:?}");
+        assert_eq!(
+            notes[0].as_str(),
+            "run: GPX details this reader doesn't keep were left out: extensions on 2 track points, \
+             name on 1 route point, extensions on 1 track, hdop on 1 waypoint, link on 1 waypoint"
+        );
+        // The waypoint off the globe is skipped and said as such, not also as left-out details.
+        assert_eq!(report.skipped, 1);
+        // Two links on one waypoint are one waypoint; a segment of a track left out whole is
+        // said with the track, not as details.
+        let xml = br#"<gpx><wpt lat="1" lon="1"><link href="a"/><link href="b"/></wpt>
+  <trk><trkseg><extensions><x/></extensions><trkpt lat="1" lon="1"/></trkseg></trk></gpx>"#;
+        let layers = read("w.gpx", xml).unwrap();
+        let said: Vec<_> = layers[0].1.messages.iter().map(|m| (m.as_str(), m.loss)).collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "w: 1 GPX track segment with fewer than two usable points was left out of tracks; its point remains in track points",
+                    Some(crate::loss::LossCode::DroppedGeometry)
+                ),
+                ("w: GPX details this reader doesn't keep were left out: link on 1 waypoint", Some(crate::loss::LossCode::DroppedElement)),
+                ("w: 1 point, route or track without usable geometry was skipped", Some(crate::loss::LossCode::DroppedFeature)),
+            ]
+        );
+        // Everything read and nothing else: no notice.
+        let clean = read("clean.gpx", GPX.as_bytes()).unwrap();
+        assert!(clean.iter().all(|(_, r)| r.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedElement))));
+    }
+
+    #[test]
+    fn a_long_list_of_left_out_details_is_cut_to_six() {
+        let extra: String = ["a", "b", "c", "d", "e", "f", "g", "h"].iter().map(|e| format!("<{e}/>")).collect();
+        let xml = format!(r#"<gpx><wpt lat="1" lon="1">{extra}</wpt></gpx>"#);
+        let layers = read("w.gpx", xml.as_bytes()).unwrap();
+        let note = layers[0].1.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedElement)).unwrap();
+        assert_eq!(
+            note.as_str(),
+            "w: GPX details this reader doesn't keep were left out: a on 1 waypoint, b on 1 waypoint, \
+             c on 1 waypoint, d on 1 waypoint, e on 1 waypoint, f on 1 waypoint, 2 more kinds"
+        );
+    }
+
     #[test]
     fn hostile_input() {
         assert!(read("x.gpx", b"<kml/>").is_err());
@@ -359,5 +459,48 @@ mod tests {
         for n in (0..GPX.len()).step_by(41) {
             let _ = read("t.gpx", &GPX.as_bytes()[..n]);
         }
+    }
+
+    #[test]
+    fn kept_route_preserves_document_tracked_counts_across_overflow() {
+        let flood: String = (0..crate::xml::MAX_LEFT_OUT_KINDS).map(|i| format!("<t{i:04}/>")).collect();
+        let xml = format!(
+            r#"<gpx>
+                <rte>
+                    <rtept lat="0" lon="0"><z>1</z></rtept>
+                    <rtept lat="1" lon="1"><z>2</z></rtept>
+                </rte>
+                <rte>
+                    <rtept lat="2" lon="2">{flood}</rtept>
+                    <rtept lat="3" lon="3"><z>3</z></rtept>
+                </rte>
+                <rte>
+                    <rtept lat="4" lon="4"><discarded_tag>x</discarded_tag></rtept>
+                </rte>
+            </gpx>"#
+        );
+        let out = read("a.gpx", xml.as_bytes()).unwrap();
+        let notes: Vec<&str> = out[0].1.messages.iter().map(|m| m.as_str()).collect();
+        let notes = notes.join("; ");
+        assert!(notes.contains("z on 3 route points"), "{notes}");
+        assert!(!notes.contains("discarded_tag"), "{notes}");
+    }
+
+    #[test]
+    fn discarded_single_point_route_details_are_not_counted() {
+        let xml = r#"<gpx>
+            <rte>
+                <rtept lat="0" lon="0"><z>1</z></rtept>
+                <rtept lat="1" lon="1"><z>2</z></rtept>
+            </rte>
+            <rte>
+                <rtept lat="4" lon="4"><discarded_tag>x</discarded_tag></rtept>
+            </rte>
+        </gpx>"#;
+        let out = read("a.gpx", xml.as_bytes()).unwrap();
+        let notes: Vec<&str> = out[0].1.messages.iter().map(|m| m.as_str()).collect();
+        let notes = notes.join("; ");
+        assert!(notes.contains("z on 2 route points"), "{notes}");
+        assert!(!notes.contains("discarded_tag"), "{notes}");
     }
 }

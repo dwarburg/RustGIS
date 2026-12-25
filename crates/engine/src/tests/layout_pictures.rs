@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 /// A `w` x `h` PNG, each pixel the opaque colour `colours` gives it, as base64: made when the test
 /// runs, for a picture whose declared size alone decides what it is answered.
 #[cfg(not(target_arch = "wasm32"))]
-fn png_b64(w: u32, h: u32, colours: impl Fn(u32, u32) -> [u8; 3]) -> String {
+pub(super) fn png_b64(w: u32, h: u32, colours: impl Fn(u32, u32) -> [u8; 3]) -> String {
     use base64::Engine as _;
     let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
     for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
@@ -89,7 +89,7 @@ fn mismatches(what: &str, got: &[(String, u64)], pinned: &[u64]) -> Vec<String> 
 
 /// Removed however the test ends.
 #[cfg(not(target_arch = "wasm32"))]
-struct Dir(std::path::PathBuf);
+pub(super) struct Dir(pub(super) std::path::PathBuf);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for Dir {
@@ -156,7 +156,10 @@ fn pictures_save_and_say_as_before() {
         ("layouts".to_string(), super::fnv_bytes(serde_json::to_string(&s.project.layouts).unwrap().as_bytes())),
         (
             "layout file".to_string(),
-            super::fnv_bytes(&crate::project::layout_file_within(&s.project.layouts[li], crate::cmd::exports::Output::UNLIMITED).unwrap()),
+            super::fnv_bytes(
+                &crate::project::layout_file_within(&s.project.layouts[li], &s.project.maps, crate::cmd::exports::Output::UNLIMITED)
+                    .unwrap(),
+            ),
         ),
         (format!("project requires {requires}"), super::fnv_bytes(requires.as_bytes())),
     ];
@@ -325,7 +328,7 @@ fn pictures_save_and_say_as_before() {
 
 /// A folder of the test's own, removed however it ends, and a session with a layout "L".
 #[cfg(not(target_arch = "wasm32"))]
-fn picture_world(test: &str) -> (Dir, Session) {
+pub(super) fn picture_world(test: &str) -> (Dir, Session) {
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-{test}-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let mut s = super::world();
@@ -348,7 +351,7 @@ fn png_file(dir: &Dir, name: &str, (w, h): (u32, u32), colour: [u8; 3]) -> (Stri
 fn picture_in(s: &Session, layout: &str, id: &Value) -> (String, Option<String>) {
     let l = s.project.layouts.iter().find(|l| l.name == layout).unwrap();
     match &l.element(id.as_u64().unwrap() as u32).unwrap().kind {
-        rustgis_map::layout::ElementKind::Picture { image, source } => (image.clone(), source.clone()),
+        rustgis_map::layout::ElementKind::Picture { image, source, .. } => (image.clone(), source.clone()),
         k => panic!("not a picture: {k:?}"),
     }
 }
@@ -369,6 +372,32 @@ fn a_picture_added_from_a_file_remembers_it() {
     let l = s.project.layouts.iter().find(|l| l.name == "L").unwrap();
     let listed = json!(crate::cmd::layout::element_list(l)).to_string();
     assert!(!listed.contains("first.png"), "{listed}");
+}
+
+/// #5183: a photo stored sideways (EXIF orientation 6) is drawn upright on the page.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_photo_added_from_a_file_is_drawn_upright() {
+    use image::ImageEncoder as _;
+    let (dir, mut s) = picture_world("a-photo-added-from-a-file-is-drawn-upright");
+    // Stored 64 x 32, red left and blue right: turned a quarter clockwise, red above blue.
+    let stored = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb(if x < 32 { [220, 30, 30] } else { [30, 30, 220] }));
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+    // Little-endian TIFF with one SHORT entry, Orientation (0x0112) = 6.
+    encoder.set_exif_metadata(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec()).unwrap();
+    encoder.encode_image(&stored).unwrap();
+    let path = dir.0.join("photo.jpg");
+    std::fs::write(&path, bytes).unwrap();
+    s.run("layout.addElement", &json!({"kind": "picture", "path": path.display().to_string(), "x": 10, "y": 10, "w": 20, "h": 40}))
+        .unwrap();
+    let layout = s.project.layouts.iter().find(|l| l.name == "L").unwrap().clone();
+    let page = crate::render::layout::render(&layout, &mut s.project.maps, 25.4, &Default::default()).unwrap();
+    // 25.4 dpi: a pixel a millimetre. Near the top and the bottom of the upright box.
+    for (y, red) in [(15, true), (45, false)] {
+        let p = page.pixel(20, y).unwrap();
+        assert!(if red { p.red() > 180 && p.blue() < 80 } else { p.blue() > 180 && p.red() < 80 }, "row {y}: {p:?}");
+    }
 }
 
 /// `layout.update` with a path reads the file again and remembers it; with an image, takes it and

@@ -17,7 +17,7 @@ fn zip() -> Vec<u8> {
 }
 
 fn first_value(s: &Session, id: u32) -> f32 {
-    s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().bands[0].data[0]
+    s.map().layer(id).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").unwrap().bands[0].data[0]
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn a_sidecar_in_the_zip_applies_to_this_session_and_the_project_keeps_the_member
     let added = s.run("layer.addDataBytes", &json!({"fileName": "t.zip", "data": data, "layer": "d/m.tif"})).unwrap();
     let id = added["layer"].as_u64().unwrap() as u32;
     let look = |s: &Session, id: u32| {
-        let r = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
+        let r = s.map().layer(id).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").unwrap().clone();
         (r.nodata, r.bands[0].name.clone(), r.bands[0].data.iter().filter(|v| r.is_valid(**v)).count())
     };
     assert_eq!(look(&s, id), (Some(7.0), "Mean".to_string(), 1));
@@ -108,7 +108,7 @@ fn a_sidecar_in_the_zip_applies_to_this_session_and_the_project_keeps_the_member
     let mut t = Session::new(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     let reopened = t.map().layers.iter().find(|l| l.name == "m").unwrap().id;
-    let r = t.map().layer(reopened).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
+    let r = t.map().layer(reopened).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").unwrap().clone();
     assert_eq!(
         (r.transform, r.crs, r.bands[0].data.clone(), r.data_type.clone()),
         (original.transform, original.crs, original.bands[0].data.clone(), original.data_type.clone())
@@ -176,7 +176,7 @@ fn a_class_raster_in_a_projected_system_reopens_as_the_file_the_zip_held() {
     let added = s.run("layer.addDataBytes", &json!({"fileName": "t.zip", "data": data, "layer": "d/c.tif"})).unwrap();
     let id = added["layer"].as_u64().unwrap() as u32;
     let look = |r: &Raster| (r.transform, r.crs, r.bands[0].data.clone(), r.data_type.clone(), format!("{:?}", r.color));
-    let held = |s: &Session, id: u32| s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
+    let held = |s: &Session, id: u32| s.map().layer(id).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").unwrap().clone();
     assert_eq!((held(&s, id).crs, held(&s, id).bands[0].classes.len()), (Crs::Epsg(32633), 3));
     let path = dir.0.join("p.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
@@ -203,7 +203,7 @@ fn a_geotiff_member_has_its_scale_applied_unless_scaled_is_false() {
     let mut s = world();
     let pixels = |s: &Session, id: u32| {
         let layer = s.map().layer(id).unwrap().raster.as_ref().unwrap();
-        (layer.scaled, layer.data.as_ref().unwrap().bands[0].data.clone())
+        (layer.scaled, layer.preview_ok("test fixture").unwrap().bands[0].data.clone())
     };
     let on = s.run("layer.addDataBytes", &json!({"fileName": "t.zip", "data": data, "layer": "d/aeti.tif"})).unwrap();
     assert_eq!(pixels(&s, on["layer"].as_u64().unwrap() as u32), (true, vec![2.8, -9999.0, 4.6, 0.3]));
@@ -245,4 +245,54 @@ fn scaled_is_not_said_ignored_for_a_geotiff_member_but_is_for_a_zip_that_adds_no
     let bytes = base64::engine::general_purpose::STANDARD.encode(&csv);
     s.run("layer.addDataBytes", &json!({"fileName": "c.zip", "data": bytes, "x": "x", "y": "y", "scaled": false})).unwrap();
     assert_eq!(ignored(&s, mark), 1);
+}
+
+#[test]
+fn non_geotiff_rasters_in_zip_are_reported_via_add_data_and_add_data_bytes() {
+    let geojson = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[1.0,2.0]}}]}"#;
+    let mixed = rustgis_data::zip::write(&[
+        ("pts.geojson".to_string(), geojson.to_vec()),
+        ("t.ctl".to_string(), b"DSET ^t.bin\n".to_vec()),
+        ("t.bin".to_string(), vec![0u8; 64]),
+    ])
+    .unwrap();
+    let only_asc = rustgis_data::zip::write(&[("grid.asc".to_string(), b"ncols 2\nnrows 2\n".to_vec())]).unwrap();
+
+    let dir = Dir::new("rasters");
+    let mixed_path = dir.0.join("mixed.zip");
+    let asc_path = dir.0.join("only_asc.zip");
+    std::fs::write(&mixed_path, &mixed).unwrap();
+    std::fs::write(&asc_path, &only_asc).unwrap();
+
+    // Path route (desktop/CLI/Python)
+    let mut s = world();
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": mixed_path.display().to_string()})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(
+        said.iter().any(|n| {
+            n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature)
+                && n.text.contains("1 raster member not added (t.ctl): unzip it and add it by itself")
+        }),
+        "{said:?}"
+    );
+    let err = s.run("layer.addData", &json!({"path": asc_path.display().to_string()})).unwrap_err();
+    assert!(err.contains("1 raster member not added (grid.asc): unzip it and add it by itself"), "{err}");
+
+    // Bytes route (web / upload)
+    let mut s = world();
+    let mark = s.notice_mark();
+    let mixed_b64 = base64::engine::general_purpose::STANDARD.encode(&mixed);
+    s.run("layer.addDataBytes", &json!({"fileName": "mixed.zip", "data": mixed_b64})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(
+        said.iter().any(|n| {
+            n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature)
+                && n.text.contains("1 raster member not added (t.ctl): unzip it and add it by itself")
+        }),
+        "{said:?}"
+    );
+    let asc_b64 = base64::engine::general_purpose::STANDARD.encode(&only_asc);
+    let err = s.run("layer.addDataBytes", &json!({"fileName": "only_asc.zip", "data": asc_b64})).unwrap_err();
+    assert!(err.contains("1 raster member not added (grid.asc): unzip it and add it by itself"), "{err}");
 }

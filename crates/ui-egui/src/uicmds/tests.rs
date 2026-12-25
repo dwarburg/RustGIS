@@ -1,7 +1,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use egui_kittest::Harness;
-use rustgis_engine::{Project, Session, data::incident};
+use rustgis_engine::{
+    Project, Session,
+    data::{error::ErrorCode, incident},
+};
 use serde_json::{Value, json};
 
 use super::ui_command_ids;
@@ -12,6 +15,17 @@ fn ui_commands_handle_hostile_params() {
     // STAC presets may fetch on dispatch. Take the same turn as the other cache tests.
     let _turn = crate::fetching::turn();
     cache::set_fetcher(|_, done| done(Err("offline UI dispatch test".into())));
+
+    let mut app = RustGisApp::new(Session::new(Project::default()));
+    for (id, params, detail) in [
+        ("ui.noSuchCommand", json!({}), "unknown command 'ui.noSuchCommand'"),
+        ("ui.stac.noSuchPreset", json!({}), "unknown command 'ui.stac.noSuchPreset'"),
+        ("ui.quickAccess", json!({"command": "noSuchCommand"}), "unknown command 'noSuchCommand'"),
+    ] {
+        let error = app.run_ui(id, &params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnknownCommand), "{error}");
+        assert_eq!(error, ErrorCode::UnknownCommand.message(detail));
+    }
 
     let common = [
         json!({}),
@@ -46,11 +60,15 @@ fn ui_commands_handle_hostile_params() {
         // Check for Updates. Synchronous file open/save dialogs already cancel in unit tests.
         let mut h = Harness::builder().build_ui_state(|ui, app: &mut RustGisApp| app.frame_ctx = Some(ui.ctx().clone()), app);
         for params in cases {
-            let outcome = catch_unwind(AssertUnwindSafe(|| h.state_mut().run_ui(id, params)))
-                .unwrap_or_else(|_| panic!("{id} panicked with {params}"));
+            let outcome = catch_unwind(AssertUnwindSafe(|| h.state_mut().run_ui(id, params))).unwrap_or_else(|_| {
+                panic!("{id} panicked with {params}. Handle malformed parameters without panicking and add a regression test")
+            });
             if let Err(error) = outcome {
-                assert!(!error.starts_with("unknown command "), "{id} with {params}: {error}");
-                assert!(incident::named(&error).is_none(), "{id} with {params}: {error}");
+                assert!(
+                    !error.starts_with("unknown command ") && ErrorCode::from_message(&error) != Some(ErrorCode::UnknownCommand),
+                    "{id} with {params}: {error}. Wire the registered id into run_ui or correct its registration"
+                );
+                assert!(incident::named(&error).is_none(), "{id} with {params}: {error}. Fix the caught panic and add a regression test");
             }
         }
     }

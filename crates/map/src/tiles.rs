@@ -93,6 +93,35 @@ impl TileKind {
     }
 }
 
+/// What an Earth Engine layer shows (#5550), as `ee.add` takes it: a tile layer's, whose map Earth
+/// Engine keeps for a few hours, so that it can be made again (`ee.renew`), and where the cells of
+/// a raster read from a box came from. Never the sign-in. Read from a project as it is: `ee.renew`
+/// checks it as `ee.add` does.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarthEngineSource {
+    /// A stored image's asset ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    /// In its place, the expression graph of a computed image, as JSON text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bands: Vec<String>,
+    /// The values drawn from the palette's first colour (or black) to its last (or full colour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub palette: Vec<String>,
+    /// The box a raster was read from (west, south, east, north, in degrees) and its cells' size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_size: Option<f64>,
+}
+
 /// A tile layer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,6 +178,16 @@ pub struct TileLayer {
     /// tile layer was before, or crisp, each of the picture's pixels a block (#2804).
     #[serde(default = "smooth", skip_serializing_if = "is_smooth")]
     pub resampling: crate::raster::Resampling,
+    /// A polygon layer (by name) outside whose shapes this layer is hidden (#2530), as a feature
+    /// or raster layer's `mask` hides it; no polygon layer of that name, and it draws whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<String>,
+    /// What it shows of Earth Engine (#5550), shared by the copies Undo keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earth_engine: Option<std::sync::Arc<EarthEngineSource>>,
+    /// Its colours greyed, lightened or changed in contrast (#5200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<crate::effects::Tone>,
     /// The catalog entry it came from (`osm`, `esri-imagery`), when it came from one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
@@ -229,6 +268,10 @@ pub struct TileLayer {
     /// `Session::notice_landed_rasters`. At most [`MAX_STEPS`](crate::time::MAX_STEPS).
     #[serde(skip)]
     pub headers_shown: Vec<String>,
+    /// Process-local identity, preserved by snapshots and edits (rename, time steps) but never
+    /// stored in a project.
+    #[serde(skip)]
+    pub instance: crate::layout::Instance,
 }
 
 /// The longest legend address kept.
@@ -448,6 +491,9 @@ impl TileLayer {
             over: None,
             blend: crate::effects::Blend::Normal,
             resampling: smooth(),
+            mask: None,
+            earth_engine: None,
+            tone: None,
             id: String::new(),
             layers: Vec::new(),
             style_layers: String::new(),
@@ -467,7 +513,13 @@ impl TileLayer {
             single_image: false,
             headers_said: Vec::new(),
             headers_shown: Vec::new(),
+            instance: crate::layout::Instance::default(),
         }
+    }
+
+    /// Identifies this live tile layer, whatever its name or address.
+    pub fn instance_id(&self) -> u64 {
+        self.instance.id()
     }
 
     /// Whether the service draws its pictures on request, for any box and size (a WMS's GetMap,
@@ -510,6 +562,11 @@ impl TileLayer {
     /// follows one.
     pub fn draws(&self) -> bool {
         self.visible && !self.time_hidden && self.error.is_none()
+    }
+
+    /// The polygon layers its mask and its tone's name, as [`crate::Layer::mask_names`].
+    pub fn mask_names(&self) -> impl Iterator<Item = &str> {
+        self.mask.as_deref().into_iter().chain(self.tone.as_ref().and_then(crate::effects::Tone::mask_layer))
     }
 
     /// Selects this tile's date and address from a normalized slider, without fetching it.
@@ -629,6 +686,9 @@ impl TileLayer {
         // Bounds from a project must describe a finite geographic rectangle. Invalid metadata
         // doesn't make the tiles unreadable; it only leaves their coverage unknown.
         let settings = (self.bounds, self.min_zoom, self.max_zoom, self.tile_size, self.opacity);
+        let tone = self.tone.take();
+        // Held to its range; one that changes nothing isn't kept.
+        self.tone = tone.as_ref().map(|t| t.drawn()).filter(|t| t.shows());
         self.bounds = self.bounds.filter(valid_bounds);
         self.max_zoom = self.max_zoom.min(MAX_ZOOM);
         self.min_zoom = self.min_zoom.min(self.max_zoom);
@@ -649,7 +709,8 @@ impl TileLayer {
             + usize::from(settings.1 != self.min_zoom)
             + usize::from(settings.2 != self.max_zoom)
             + usize::from(settings.3 != self.tile_size)
-            + usize::from(settings.4 != self.opacity);
+            + usize::from(settings.4 != self.opacity)
+            + usize::from(tone.is_some_and(|t| t.check().is_err()));
         repairs.text += usize::from(self.attribution.chars().nth(500).is_some());
         repairs.text += usize::from(
             self.id.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) || self.id.chars().nth(80).is_some(),
@@ -785,6 +846,9 @@ impl TileLayer {
             over: _,
             blend: _,
             resampling: _,
+            mask: _,
+            earth_engine: _,
+            tone: _,
             id: _,
             layers: _,
             style_layers: _,
@@ -804,6 +868,7 @@ impl TileLayer {
             single_image: _,
             headers_said: _,
             headers_shown: _,
+            instance: _,
         } = self;
         use crate::TileRole as R;
         let mut out = vec![(R::Url, url.as_str(), self.local_file().is_some())];
@@ -1133,5 +1198,23 @@ mod tests {
             assert!(t.legends.iter().all(|l| l.min_scale.is_none() && l.max_scale.is_none() || l.min_scale.is_some_and(|m| m > 0.0)));
         }
         assert_eq!(checked_legends([Legend { url: format!("https://x.org/{}", "a".repeat(MAX_LEGEND_URL)), ..Legend::default() }]), []);
+    }
+
+    /// #5115 (9b): each live tile layer has a runtime identity that is preserved across clones
+    /// (undo snapshots), ignored by `PartialEq`, omitted from saved JSON, and assigned afresh on
+    /// load.
+    #[test]
+    fn runtime_identity_is_transparent_and_not_saved() {
+        let a = TileLayer::new("Places", TileKind::Vector, "https://places.test/{z}/{x}/{y}.pbf");
+        let b = TileLayer::new("Places", TileKind::Vector, "https://places.test/{z}/{x}/{y}.pbf");
+        assert_eq!(a, b);
+        assert_ne!(a.instance_id(), b.instance_id());
+        let cloned = a.clone();
+        assert_eq!(cloned.instance_id(), a.instance_id());
+        let saved = serde_json::to_value(&a).unwrap();
+        assert!(saved.get("instance").is_none(), "runtime identity must not be serialized: {saved}");
+        let loaded: TileLayer = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, a);
+        assert_ne!(loaded.instance_id(), a.instance_id());
     }
 }

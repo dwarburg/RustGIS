@@ -16,7 +16,9 @@ pub mod diagram;
 pub mod directions;
 pub mod earthdata;
 pub mod edit;
+pub mod ee;
 pub mod effects;
+pub mod elevation_tiles;
 pub mod embeddings;
 pub mod exports;
 pub mod extensions;
@@ -37,6 +39,8 @@ pub mod imagery;
 pub(crate) mod in_blocks;
 mod info_chart;
 pub mod items;
+pub(crate) mod kept_read;
+pub(crate) mod label_report;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
@@ -44,6 +48,8 @@ pub mod layout;
 pub mod navigate;
 pub mod nldi;
 pub mod notebook;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod packages;
 pub mod pg;
 pub mod plugins;
 pub mod portals;
@@ -61,6 +67,7 @@ pub mod search;
 pub mod select;
 pub mod service;
 pub mod service_added;
+pub mod session_script;
 pub mod share;
 pub mod sharing;
 pub mod shown;
@@ -70,6 +77,8 @@ pub mod sql;
 pub mod stac;
 pub mod stac_area;
 pub mod stac_bands;
+pub mod stac_download;
+pub mod stac_mosaic;
 pub mod surface;
 pub mod symbology_copy;
 pub mod table_stats;
@@ -83,10 +92,12 @@ pub mod whole;
 pub mod workflows;
 pub mod workspace;
 pub mod zarr;
+pub(crate) mod zip_range;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use rustgis_data::error::ErrorCode;
 use serde_json::Value;
 
 use crate::{CommandSpec, Session};
@@ -119,6 +130,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(cube_catalog::commands());
     v.extend(select::commands());
     v.extend(edit::commands());
+    v.extend(elevation_tiles::commands());
     v.extend(clipboard::commands());
     v.extend(labels::commands());
     v.extend(graphics::commands());
@@ -136,6 +148,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(workspace::commands());
     v.extend(gp::commands());
     v.extend(history::commands());
+    v.extend(session_script::commands());
     v.extend(share::commands());
     v.extend(sql::commands());
     v.extend(pg::commands());
@@ -148,6 +161,8 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
+    v.extend(stac_download::commands());
+    v.extend(stac_mosaic::commands());
     v.extend(portals::commands());
     v.extend(catalogs::commands());
     v.extend(webdata::commands());
@@ -155,6 +170,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(earthdata::commands());
     v.extend(copernicus::commands());
     v.extend(arcgis::commands());
+    v.extend(ee::commands());
     v.extend(nldi::commands());
     v.extend(time::commands());
     v
@@ -175,14 +191,43 @@ pub fn spec(id: &str) -> Option<&'static CommandSpec> {
         .get(id)
 }
 
+/// A required parameter that its parser could not read. Null is supplied input too;
+/// choosing the code from the original value avoids calling a wrong type missing.
+pub(crate) fn required_parameter(p: &Value, key: &str, detail: &str) -> String {
+    let code = if p.get(key).is_none() { ErrorCode::MissingParameter } else { ErrorCode::InvalidParameter };
+    code.message(detail)
+}
+
+/// Preserves a [`rustgis_data::DataError`]'s typed code at the front of a plain command error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn data_error_message(e: &rustgis_data::DataError) -> String {
+    e.code().map_or_else(|| e.to_string(), |code| code.message(e))
+}
+
 /// Parse a user-supplied CRS and report an explicit WKT compatibility choice, or a shift its WKT
 /// gives that isn't applied.
 pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::raster::Crs, String> {
-    let crs = rustgis_data::raster::Crs::parse(text)?;
+    let crs = rustgis_data::raster::Crs::parse_coded(text)?;
     if let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs) {
         s.say_warning(note.prefixed("crs"));
     }
     Ok(crs)
+}
+
+/// Counts a coordinate system a command is given against those typed in commands, before a reader
+/// that takes it as a file's: limit and length errors are returned, and any other is left to the
+/// reader to report.
+pub(crate) fn count_typed_crs(text: &str) -> Result<(), String> {
+    let text = text.trim();
+    let read = if text.contains('[') {
+        rustgis_data::raster::wkt::read_wkt_noted_as(text, true).map(drop)
+    } else {
+        rustgis_data::raster::Crs::parse_typed(text).map(drop)
+    };
+    match read {
+        Err(e) if e.starts_with("too many") || e.starts_with("coordinate system definition is too long") => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// `text`, given as a command's `key`, when it has at most `limit` characters; else an error
@@ -192,7 +237,7 @@ pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::ras
 pub(crate) fn within(key: &str, of: &str, text: &str, limit: usize) -> Result<String, String> {
     let n = text.chars().count();
     if n > limit {
-        return Err(format!("{key} is {n} characters: {of} takes at most {limit}"));
+        return Err(ErrorCode::InvalidParameter.message(format!("{key} is {n} characters: {of} takes at most {limit}")));
     }
     Ok(text.to_string())
 }
@@ -207,14 +252,14 @@ pub(crate) fn name_given(p: &Value, of: &str, max: usize) -> Result<Option<Strin
 /// many there are and how many `of` takes, rather than the rest dropped without a word (#1888).
 pub(crate) fn at_most<T>(key: &str, of: &str, items: &[T], limit: usize) -> Result<(), String> {
     if items.len() > limit {
-        return Err(format!("{key} has {} entries: {of} takes at most {limit}", items.len()));
+        return Err(ErrorCode::InvalidParameter.message(format!("{key} has {} entries: {of} takes at most {limit}", items.len())));
     }
     Ok(())
 }
 
 /// Report a CRS already validated by a pure options parser, after its options were applied.
 pub(crate) fn say_crs_note(s: &mut Session, text: &str) {
-    if let Ok(crs) = rustgis_data::raster::Crs::parse(text)
+    if let Ok(crs) = rustgis_data::raster::Crs::parse_typed(text)
         && let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs)
     {
         s.say_warning(note.prefixed("crs"));
@@ -241,8 +286,8 @@ pub(crate) fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_m
             .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(rustgis_map::Rgba::from_hex)
             .map(|rgba| Some(Some(rgba)))
-            .ok_or_else(|| format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'")),
-        Some(_) => Err(format!("{k} must be \"#RRGGBB\" or null")),
+            .ok_or_else(|| ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'"))),
+        Some(_) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" or null"))),
     }
 }
 
@@ -250,8 +295,26 @@ pub(crate) fn ps<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
 
+/// An optional field name: absent or null is none, text is its name, and another type is refused.
+pub(crate) fn field_param<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => Ok(Some(name)),
+        Some(other) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be text, not {other}"))),
+    }
+}
+
 pub(crate) fn f(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).filter(|x: &f64| x.is_finite())
+}
+
+/// Refuses `k` when it is given (and not null) and isn't `took`, what the command takes of it: a
+/// value past its range, held to it, or one that isn't a number. `range` says what it takes.
+pub(crate) fn kept(p: &Value, k: &str, took: Option<f64>, range: &str) -> Result<(), String> {
+    match p.get(k).filter(|v| !v.is_null()) {
+        Some(v) if f(p, k).is_none() || f(p, k) != took => Err(format!("{k} {v}: {range}")),
+        _ => Ok(()),
+    }
 }
 
 /// A whole number from an integer, a float with no fraction, or a numeric string (forms send
@@ -260,11 +323,13 @@ pub(crate) fn uint(p: &Value, k: &str) -> Option<u64> {
     f(p, k).filter(|x| *x >= 0.0 && x.fract() == 0.0 && *x <= u64::MAX as f64).map(|x| x as u64)
 }
 
+pub(crate) use rustgis_analysis::whole_u64;
+
 /// Moves item `from` of `items` to `p`'s `to` (0: first; past the end: last) for `map.move` and
 /// `layout.move`, and gives where it went. A move to where the item is changes nothing and leaves
 /// no undo step.
 pub(crate) fn move_item<T>(s: &mut Session, items: impl Fn(&mut Session) -> &mut Vec<T>, from: usize, p: &Value) -> Result<usize, String> {
-    let to = uint(p, "to").ok_or("to is required (an index)")?;
+    let to = uint(p, "to").ok_or_else(|| required_parameter(p, "to", "to is required (an index)"))?;
     let v = items(s);
     if from >= v.len() {
         return Err("no such item".into());
@@ -432,6 +497,15 @@ pub fn asks_anonymous(p: &Value) -> bool {
     read_flag(p, "anonymous")
 }
 
+/// How [`b`] reads a true/false parameter without recording an unread-value notice: `None` for
+/// null, [`bool_value`] first, then any other text as `false`, and any other value as `None`.
+pub(crate) fn bool_param_value(v: &Value) -> Option<bool> {
+    if v.is_null() {
+        return None;
+    }
+    bool_value(v).or_else(|| v.is_string().then_some(false))
+}
+
 /// A true/false parameter, as [`bool_value`] reads it. Other text (such as `"auto"`) is read as
 /// false, as before; another number, a list or an object is `None` (left as it was), as before;
 /// either way the command's notice names it (#1600). A missing or null parameter is `None`.
@@ -465,7 +539,7 @@ pub(crate) fn b(p: &Value, k: &str) -> Option<bool> {
             }
         });
     }
-    read.or_else(|| v.is_string().then_some(false))
+    bool_param_value(v)
 }
 
 /// Reads the true/false parameter `k` of `p` now, on the command's thread (where an unreadable
@@ -541,10 +615,17 @@ pub(crate) fn take_unread_bools() -> Option<String> {
     Some(format!("Not read as true or false: {} (a true/false parameter takes true, false, yes, no, on, off, 1 or 0)", list.join(", ")))
 }
 
+/// Shared absence reported by layer conditions before command execution.
+pub(crate) const NO_ACTIVE_LAYER: &str = "select a layer in the Layers pane first";
+pub(crate) const NO_ACTIVE_RASTER: &str = "select a raster layer in the Layers pane first";
+pub(crate) const FEATURE_LAYER_REQUIRED: &str = "this works on feature layers, not rasters";
+pub(crate) const RASTER_LAYER_REQUIRED: &str = "this works on raster layers";
+pub(crate) const NO_ACTIVE_POLYGONS: &str = "select a layer containing polygons in the Layers pane first";
+
 pub(crate) fn need_layer(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(_) => None,
-        None => Some("select a layer in the Layers pane first"),
+        None => Some(NO_ACTIVE_LAYER),
     }
 }
 
@@ -558,13 +639,13 @@ pub(crate) fn need_layer_or_table(s: &Session) -> Option<&'static str> {
 pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if !l.is_raster() => None,
-        Some(_) => Some("this works on feature layers, not rasters"),
-        None => Some("select a layer in the Layers pane first"),
+        Some(_) => Some(FEATURE_LAYER_REQUIRED),
+        None => Some(NO_ACTIVE_LAYER),
     }
 }
 
-/// A feature (vector) layer is active, or the command is given a standalone table as its `layer` (it
-/// refuses it, saying why: [`table_given_as_layer`]).
+/// A feature (vector) layer is active, or the command names a standalone table (by `"table"` or
+/// as `"layer"`: [`table_given_as_layer`]).
 pub(crate) fn need_feature_layer_or_table(s: &Session) -> Option<&'static str> {
     if s.condition_table.is_some() { None } else { need_feature_layer(s) }
 }
@@ -598,23 +679,31 @@ pub(crate) fn need_layers(s: &Session) -> Option<&'static str> {
 /// is framed; adding to a map that holds something leaves the view where the user put it.
 pub(crate) fn map_is_empty(s: &Session) -> bool {
     let m = s.map();
-    m.layers.is_empty()
-        && !m.tiles.iter().any(|t| {
-            t.overlay || matches!(t.kind, rustgis_map::TileKind::Cog | rustgis_map::TileKind::PmTiles | rustgis_map::TileKind::MbTiles)
-        })
+    m.layers.is_empty() && !holds_tile_data(m)
 }
 
+/// Why a grid isn't drawn in a local engineering system (#1971).
+pub(crate) const ENGINEERING_GRID: &str =
+    "crs: a grid is drawn on the globe, where a local engineering drawing has no place; a drawing's frame has no grid";
+
+/// Whether `m` has web tiles that are data rather than its basemap: an overlay, or tiles of a
+/// file or archive (COG, PMTiles, MBTiles).
+pub(crate) fn holds_tile_data(m: &rustgis_map::Map) -> bool {
+    m.tiles.iter().any(|t| {
+        t.overlay || matches!(t.kind, rustgis_map::TileKind::Cog | rustgis_map::TileKind::PmTiles | rustgis_map::TileKind::MbTiles)
+    })
+}
+
+/// The condition a command that needs a selection gives without one, coded as such when it fails.
+pub(crate) const NOTHING_SELECTED: &str = "nothing is selected";
+
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+    if s.map().selection_count() == 0 { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Something is selected: features of a layer, or rows of a standalone table.
 pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
-        Some("nothing is selected")
-    } else {
-        None
-    }
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.
@@ -663,9 +752,10 @@ impl<'a> InputContext<'a> {
         let map = self.map();
         match given_layer(map, p, "layer") {
             Some(layer) => layer.map(|l| l.id),
-            None => {
-                self.active_layer.filter(|id| map.layer(*id).is_some()).ok_or_else(|| "select a layer in the Layers pane first".to_string())
-            }
+            None => self
+                .active_layer
+                .filter(|id| map.layer(*id).is_some())
+                .ok_or_else(|| rustgis_data::error::ErrorCode::NoActiveLayer.message(NO_ACTIVE_LAYER)),
         }
     }
     /// Uses the original raw selection fields, including their behavior after map activation.
@@ -678,13 +768,15 @@ impl<'a> InputContext<'a> {
 /// [`InputContext::layer_id`] reads `layer` (#3509); `None` when `key` gives neither.
 pub(crate) fn given_layer<'a>(map: &'a rustgis_map::Map, p: &Value, key: &str) -> Option<Result<&'a rustgis_map::Layer, String>> {
     Some(match p.get(key)? {
-        Value::Number(n) => {
-            n.as_u64().and_then(|n| u32::try_from(n).ok()).and_then(|id| map.layer(id)).ok_or_else(|| format!("no layer with id {n}"))
-        }
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(|id| map.layer(id))
+            .ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer with id {n}"))),
         Value::String(s) => map
             .layer_by_name(s)
             .or_else(|| s.parse::<u32>().ok().and_then(|id| map.layer(id)))
-            .ok_or_else(|| format!("no layer named '{s}'")),
+            .ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer named '{s}'"))),
         _ => return None,
     })
 }
@@ -725,16 +817,17 @@ pub enum Unlisted {
     /// Nothing more is known.
     #[default]
     Unknown,
-    /// Add Data may read a QGIS style beside `path`; with `"qgisStyle": false` it reads `files`.
-    Style { path: std::path::PathBuf, files: Option<Vec<std::path::PathBuf>> },
     /// A save would replace this existing file, which isn't the open project's.
     Replaces(std::path::PathBuf),
     /// This file couldn't be checked against the open project's (an error other than not found).
     Unchecked(std::path::PathBuf),
     /// The call itself is refused, for this reason.
     Refused(String),
-    /// A raster's companion files weren't listed: its folder has more entries than RustGIS looks through.
+    /// A raster's or Shapefile's companion files weren't listed: its folder has more entries than RustGIS looks through.
     LargeFolder(std::path::PathBuf),
+    /// An Arc/Info grid's folder couldn't be listed (it can be searched, not read): nothing more is known of its files, but
+    /// the folder is bound, so the files read there are checked as they are opened.
+    UnlistedFolder(std::path::PathBuf),
 }
 
 /// Pure references selected by an executor, before it loads data or changes the session.
@@ -752,6 +845,9 @@ pub(crate) struct Inputs {
     pub file_places: Option<Vec<std::path::PathBuf>>,
     /// The file the call names, when it names one: Full access checks it whether or not it's there.
     pub file_given: Option<std::path::PathBuf>,
+    /// A local file the call reads whole, bound only by its run's open guard; it does not affect
+    /// the decision or its message.
+    pub file_read: Option<std::path::PathBuf>,
     /// Why `file_places` is `None`, when the resolver knows: the policy's refusal says so.
     pub unlisted: Unlisted,
     /// This owner actually selected the ordinary active/default layer.
@@ -770,6 +866,7 @@ impl Inputs {
             review_places: Vec::new(),
             file_places: None,
             file_given: None,
+            file_read: None,
             unlisted: Unlisted::Unknown,
             uses_default: false,
         }
@@ -826,6 +923,7 @@ impl Inputs {
             review_places: Vec::new(),
             file_places: None,
             file_given: None,
+            file_read: None,
             unlisted: Unlisted::Unknown,
             uses_default: !matches!(p.get("layer"), Some(serde_json::Value::String(_) | serde_json::Value::Number(_))),
         })
@@ -838,6 +936,19 @@ impl Inputs {
         let mut inputs = Self::layers(std::iter::empty());
         inputs.unresolved = true;
         inputs
+    }
+    /// Lists the files an export of `maps` to `p`'s `path` reads and writes, when they can all be
+    /// listed ([`whole::drawn_file_places`]), or keeps why not.
+    pub fn list_export<'a>(&mut self, maps: impl IntoIterator<Item = &'a rustgis_map::Map>, p: &serde_json::Value) {
+        match whole::drawn_file_places(maps) {
+            Ok(places) => {
+                self.file_places = places.zip(ps(p, "path")).map(|(mut places, path)| {
+                    places.push(path.into());
+                    places
+                });
+            }
+            Err(unlisted) => self.unlisted = unlisted,
+        }
     }
     /// Combines operation-owned dependency selections without widening to unrelated namespaces.
     pub fn extend(&mut self, other: Self) {
@@ -852,6 +963,7 @@ impl Inputs {
             ours
         });
         self.file_given = self.file_given.take().or(other.file_given);
+        self.file_read = self.file_read.take().or(other.file_read);
         if self.unlisted == Unlisted::Unknown {
             self.unlisted = other.unlisted;
         }

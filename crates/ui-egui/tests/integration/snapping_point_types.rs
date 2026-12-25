@@ -18,7 +18,7 @@ fn c(x: f64, y: f64) -> Coord {
 /// Creates an ordinary upstream feature layer; no files, provider or product shell is involved.
 fn add(session: &mut Session, name: &str, geometry: Geometry) -> u32 {
     let mut data = Dataset::new(name, geometry.kind(), vec![]);
-    data.features = vec![Feature { id: 1, geometry: Some(geometry), attrs: vec![] }].into();
+    data.features = vec![Feature::new(1, Some(geometry), vec![])].into();
     session.map_mut().add_dataset(data)
 }
 
@@ -34,7 +34,8 @@ fn harness(source: Geometry, target: Geometry, vertex: bool, bearing: f64) -> Ha
     session.map_mut().camera.center = Coord::new(100., 80.);
     session.map_mut().camera.res = 1.;
     session.map_mut().camera.set_bearing(bearing);
-    session.map_mut().editing.snapping = Snapping { enabled: true, tolerance_px: 8., vertex, edge: !vertex, end: false };
+    session.map_mut().editing.snapping =
+        Snapping { enabled: true, tolerance_px: 8., vertex, edge: !vertex, end: false, ..Snapping::default() }.without_derived();
     let mut app = RustGisApp::new(session);
     app.run("tool.set", json!({"tool":"editVertices"})).unwrap();
     app.ui.tab = "Edit".into();

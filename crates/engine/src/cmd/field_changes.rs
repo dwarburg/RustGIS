@@ -24,7 +24,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rustgis_data::raster::Crs;
-use rustgis_data::{Geometry, RowRef, Value};
+use rustgis_data::{Geometry, RowRef, Value, ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -235,7 +235,7 @@ impl Serialize for Print<'_> {
         impl Serialize for Values<'_> {
             fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 let Print { row, fields, .. } = self.0;
-                s.collect_seq(fields.iter().map(|j| j.map_or(&Value::Null, |j| row.value(j))))
+                s.collect_seq(fields.iter().map(|j| j.map_or(ValueRef::Null, |j| row.value(j))))
             }
         }
         use serde::ser::SerializeStruct;
@@ -737,6 +737,25 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
 /// It runs on the window's thread, as Bring Back does: one pass over each changed layer of the
 /// source and of the package's map, the rest as large as the changes.
 pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, changes: &Changes) -> Result<serde_json::Value, String> {
+    // The features whose heights and measures a shape from the field replaced: the field's copy
+    // is in x and y. Said however it ends, as what was written before a failure may be kept.
+    let mut drops = rustgis_data::ZmDrops::default();
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = apply_counting(s, ai, edited, changes, &mut drops);
+    if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
+        s.say(said);
+    }
+    done
+}
+
+/// [`apply`], counting into `drops` the features whose heights and measures it dropped.
+fn apply_counting(
+    s: &mut Session,
+    ai: usize,
+    edited: &rustgis_map::Map,
+    changes: &Changes,
+    drops: &mut rustgis_data::ZmDrops,
+) -> Result<serde_json::Value, String> {
     let area = s.project.offline_areas.get(ai).ok_or("no such area")?;
     let (area_name, source) = (area.name.clone(), area.map.clone());
     let offline_map = super::workspace::area_map_index(&s.project, ai);
@@ -888,7 +907,7 @@ pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, chang
             }
         }
         let field_value =
-            |row: usize, field: &str| theirs.field_index(field).map_or(&Value::Null, |i| theirs.features.value(row, i)).clone();
+            |row: usize, field: &str| theirs.field_index(field).map_or(ValueRef::Null, |i| theirs.features.value(row, i)).to_value();
         let mut written = HashSet::new();
         let lost = |kind, id, values, shape| -> Result<_, String> {
             Ok(super::workspace::conflict(&changes.package, lc.layer, &name, id, kind, values, kept_shape(id, shape)?))
@@ -913,10 +932,10 @@ pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, chang
                 let Some(j) = sl.dataset.field_index(field) else { continue };
                 let new = field_value(p, field);
                 let now = sl.dataset.features.value(r, j);
-                if now != &new {
+                if now != new {
                     // Changed at home too: home's value is replaced, and kept as the one that lost.
                     if now != was {
-                        values.push((field.clone(), now.clone()));
+                        values.push((field.clone(), now.to_value()));
                     }
                     sl.dataset.features.set_value(r, j, new);
                     changed = true;
@@ -929,7 +948,7 @@ pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, chang
                     if now != was.as_ref() {
                         shape = Some(now.cloned());
                     }
-                    sl.dataset.features.set_geometry(r, new.cloned());
+                    sl.dataset.features.set_geometry(r, new.cloned(), drops);
                     changed = true;
                 }
             }
@@ -983,7 +1002,7 @@ pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, chang
             let mut attrs = vec![Value::Null; sl.dataset.fields.len()];
             for (f, v) in theirs.fields.iter().zip(row.values()) {
                 if let Some(cell) = sl.dataset.field_index(&f.name).and_then(|j| attrs.get_mut(j)) {
-                    *cell = v.clone();
+                    *cell = v.to_value();
                 }
             }
             sl.dataset.features.push_parts(own, row.geometry().cloned(), attrs);
@@ -1123,7 +1142,7 @@ pub(crate) fn photos_named(
         let ids: HashSet<u64> = lc.added.iter().copied().chain(photo_edits).collect();
         for row in l.dataset.features.rows().filter(|r| ids.contains(&r.id())) {
             for fi in &fis {
-                if let Value::Text(text) = row.value(*fi) {
+                if let ValueRef::Text(text) = row.value(*fi) {
                     named.extend(entries(text));
                 }
             }

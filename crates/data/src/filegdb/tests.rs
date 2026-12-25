@@ -35,6 +35,10 @@ fn utf16_bytes(s: &str) -> Vec<u8> {
 enum F {
     Oid,
     Text(&'static str),
+    /// A text field with explicit flags and default bytes.
+    TextDefault(&'static str, u8, &'static [u8]),
+    /// A 16-bit integer field with explicit flags and default bytes.
+    Short(&'static str, u8, &'static [u8]),
     Int(&'static str),
     /// A 64-bit floating point field.
     Double(&'static str),
@@ -56,6 +60,7 @@ enum F {
 /// One row's stored values (the object ID stores nothing): `None` is null.
 enum V {
     Text(Option<&'static str>),
+    Short(Option<i16>),
     Int(Option<i32>),
     Double(Option<f64>),
     Single(Option<f32>),
@@ -114,6 +119,19 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                 f.extend(255i32.to_le_bytes());
                 f.extend([5, 0]);
             }
+            F::TextDefault(n, flag, default) => {
+                name(&mut f, n);
+                f.push(4);
+                f.extend(255i32.to_le_bytes());
+                f.push(*flag);
+                f.extend(varuint(default.len() as u64));
+                f.extend(*default);
+            }
+            F::Short(n, flag, default) => {
+                name(&mut f, n);
+                f.extend([0, 2, *flag, default.len() as u8]);
+                f.extend(*default);
+            }
             F::Int(n) => {
                 name(&mut f, n);
                 f.extend([1, 4, 5, 0]);
@@ -142,9 +160,14 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
             }
         }
     }
-    // Every field but the object ID can be null here (the shape's flag 7 says so), so each has a
-    // bit in the null flags.
-    let nullable = fields.iter().filter(|f| !matches!(f, F::Oid)).count();
+    // Every field but the object ID can be null here (unless explicit flags clear bit 0), so each
+    // nullable field has a bit in the null flags.
+    let nullable_field = |f: &F| match f {
+        F::Oid => false,
+        F::TextDefault(_, flag, _) | F::Short(_, flag, _) => flag & 1 != 0,
+        _ => true,
+    };
+    let nullable = fields.iter().filter(|f| nullable_field(f)).count();
     let mut t = vec![0u8; 40];
     t.extend((f.len() as i32).to_le_bytes());
     t.extend(&f);
@@ -152,10 +175,12 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
     for row in rows {
         let mut nulls = vec![0u8; nullable.div_ceil(8)];
         let mut body = Vec::new();
-        for (bit, v) in row.iter().enumerate() {
+        let mut bit = 0usize;
+        for (field, v) in fields.iter().filter(|f| !matches!(f, F::Oid)).zip(row.iter()) {
+            let is_nullable = nullable_field(field);
             match v {
-                V::Text(None) | V::Int(None) | V::Double(None) | V::Single(None) | V::Date(None) => {
-                    if let Some(b) = nulls.get_mut(bit / 8) {
+                V::Text(None) | V::Short(None) | V::Int(None) | V::Double(None) | V::Single(None) | V::Date(None) => {
+                    if is_nullable && let Some(b) = nulls.get_mut(bit / 8) {
                         *b |= 1 << (bit % 8);
                     }
                 }
@@ -163,6 +188,7 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                     body.extend(varuint(s.len() as u64));
                     body.extend(s.as_bytes());
                 }
+                V::Short(Some(i)) => body.extend(i.to_le_bytes()),
                 V::Int(Some(i)) => body.extend(i.to_le_bytes()),
                 V::Double(Some(d)) => body.extend(d.to_le_bytes()),
                 V::Single(Some(d)) => body.extend(d.to_le_bytes()),
@@ -177,6 +203,9 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                     body.extend(b);
                 }
             }
+            if is_nullable {
+                bit += 1;
+            }
         }
         offsets.push(t.len() as u32);
         t.extend(((nulls.len() + body.len()) as i32).to_le_bytes());
@@ -190,10 +219,11 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
     t[24..32].copy_from_slice(&size.to_le_bytes());
     t[32..40].copy_from_slice(&40i64.to_le_bytes());
     let mut x = Vec::new();
-    for v in [3i32, 1, rows.len() as i32, 4] {
+    let blocks = offsets.len().div_ceil(1024).max(1);
+    for v in [3i32, blocks as i32, rows.len() as i32, 4] {
         x.extend(v.to_le_bytes());
     }
-    for i in 0..1024 {
+    for i in 0..blocks * 1024 {
         x.extend(offsets.get(i).copied().unwrap_or(0).to_le_bytes());
     }
     x.extend([0u8; 16]);
@@ -265,6 +295,19 @@ fn geodatabase(tables: Vec<(&'static str, (Vec<u8>, Vec<u8>))>) -> Vec<(String, 
         files.push((format!("a{:08x}.gdbtablx", i + 2), x));
     }
     files
+}
+
+/// The files of a geodatabase holding one polygon feature class, `Parcels`, for tests elsewhere in
+/// the crate (an ArcGIS package's, #4159).
+pub(crate) fn one_layer_geodatabase() -> Vec<(String, Vec<u8>)> {
+    let fields = [F::Oid, F::Shape { z: false, wkt: LONLAT }, F::Text("name")];
+    let rows = vec![vec![V::Blob(polygon(&square(0.0, 0.0, 1.0))), V::Text(Some("a"))]];
+    geodatabase(vec![("Parcels", table(4, &fields, &rows))])
+}
+
+/// The names [`list`] gives a geodatabase folder.
+fn names(dir: &Path) -> Vec<String> {
+    list(dir).unwrap().entries.into_iter().map(|e| e.name).collect()
 }
 
 fn read_files(files: &[(String, Vec<u8>)]) -> Result<Vec<(Dataset, ReadReport)>> {
@@ -887,7 +930,7 @@ fn reads_what_gdal_writes_when_gdal_is_installed() {
     run(&["-f", "OpenFileGDB", "-a_srs", "EPSG:4326", "-nlt", "POINT", "-nln", "places", "-oo", "AUTODETECT_TYPE=YES", &gdb_s, &points_s]);
     run(&["-f", "OpenFileGDB", "-update", "-a_srs", "EPSG:2056", "-nlt", "GEOMETRYCOLLECTIONZ", "-nln", "blocks", &gdb_s, &tins_s]);
     assert!(is_geodatabase(&gdb));
-    assert_eq!(layers(&gdb).unwrap(), ["places", "blocks"]);
+    assert_eq!(names(&gdb), ["places", "blocks"]);
     let read = read_dir(&gdb, None).unwrap().layers;
     let (places, report) = &read[0];
     assert_eq!(report.skipped, 0, "{report:?}");
@@ -945,6 +988,29 @@ fn planetary_systems_are_said_or_refused() {
         "{:?}",
         report.messages
     );
+}
+
+/// A vertical system after the WKT's own (#4785), or a compound system's (#4859), is said as not
+/// kept, whether the code or the WKT places the layer; without one, nothing is said.
+#[test]
+fn a_vertical_system_after_the_wkts_own_is_said() {
+    let esri_bng = r#"PROJCS["British_National_Grid",GEOGCS["GCS_OSGB_1936",DATUM["D_OSGB_1936",SPHEROID["Airy_1830",6377563.396,299.3249646]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",400000.0],PARAMETER["False_Northing",-100000.0],PARAMETER["Central_Meridian",-2.0],PARAMETER["Scale_Factor",0.9996012717],PARAMETER["Latitude_Of_Origin",49.0],UNIT["Meter",1.0]]"#;
+    let heights = format!(
+        r#"{esri_bng},VERTCS["Newlyn",VDATUM["Ordnance_Datum_Newlyn"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#
+    );
+    let compound = format!(
+        r#"COMPD_CS["British_National_Grid + Newlyn",{esri_bng},VERT_CS["Newlyn",VERT_DATUM["Ordnance_Datum_Newlyn",2005],UNIT["Meter",1.0]]]"#
+    );
+    for code in [Some(27700), None] {
+        for (wkt, said) in [(heights.as_str(), 1), (compound.as_str(), 1), (esri_bng, 0)] {
+            let mut report = ReadReport::default();
+            let (crs, t) = esri_crs(code, Some(wkt), &mut report).unwrap();
+            assert!(crs.is_some() && t.is_some(), "{code:?}: {crs:?}");
+            let dropped: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), said, "{code:?}: {:?}", report.messages);
+            assert!(dropped.iter().all(|n| n.text.contains("'Newlyn'")), "{dropped:?}");
+        }
+    }
 }
 
 /// #1677: an EPSG code is used as a `.prj`'s own `AUTHORITY` is: when the WKT gives no shift to WGS
@@ -1534,7 +1600,7 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
         ("fras_bnd_int8", int_tbl()),
     ]);
     write_gdb(&raster_only, &files);
-    assert_eq!(layers(&raster_only).unwrap(), ["int8"]);
+    assert_eq!(names(&raster_only), ["int8"]);
     let r = read_dir(&raster_only, None).unwrap();
     assert!(r.layers.is_empty(), "{:?}", r.layers);
     assert!(r.unread.is_empty(), "{:?}", r.unread);
@@ -1571,14 +1637,14 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
         ("solo_raster_field", raster_tbl()),
     ]);
     write_gdb(&mixed, &files);
-    assert_eq!(layers(&mixed).unwrap(), ["Roads", "int8", "dem", "fras_notes", "fras_ras_orphan", "solo_raster_field"]);
+    assert_eq!(names(&mixed), ["Roads", "int8", "dem", "fras_notes", "fras_ras_orphan", "solo_raster_field"]);
     let r = read_dir(&mixed, None).unwrap();
     let names: Vec<&str> = r.layers.iter().map(|(ds, _)| ds.name.as_str()).collect();
     assert_eq!(names, ["Roads", "fras_notes", "fras_ras_orphan"]);
     assert_eq!(r.rasters, ["int8", "dem"]);
     assert_eq!(r.unread.len(), 1, "{:?}", r.unread);
     assert_eq!(r.unread[0].0, "solo_raster_field");
-    assert!(r.unread[0].1.contains("raster field"), "{:?}", r.unread);
+    assert!(r.unread[0].1.contains("raster field") && r.unread[0].1.contains("'RASTER'"), "{:?}", r.unread);
     // Picking the feature class skips the rasters cleanly.
     let picked = read_dir(&mixed, Some("Roads")).unwrap();
     assert_eq!(picked.layers.len(), 1);
@@ -1586,7 +1652,7 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
 
     // `list` marks raster datasets explicitly while keeping `fras_*` storage tables hidden.
     assert_eq!(
-        list(&mixed).unwrap(),
+        list(&mixed).unwrap().entries,
         vec![
             LayerEntry { name: "Roads".into(), raster: false },
             LayerEntry { name: "int8".into(), raster: true },
@@ -1628,6 +1694,48 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
     assert!(raster_files(&mixed, Some("Roads")).is_err());
 }
 
+/// A field with a default value always carries its default bytes in the header, even when the
+/// editable flag (0x04) is unset — as ArcGIS Pro writes `VALIDATIONSTATUS` (Int16, flags 0x03,
+/// 2-byte default) for attribute rules (#4502).
+#[test]
+fn non_editable_fields_with_default_values_keep_following_fields_intact() {
+    const DEFAULT_STATUS: [u8; 2] = 6i16.to_le_bytes();
+    // Both `AFTER` (length 5: previously corrupted to `\u{0500}AFTER`) and `REMARKS` (length 7:
+    // previously refused as an unknown field), for non-editable flags (0x03, 0x02) and editable
+    // flags (0x05, 0x07).
+    for (flag, status_val) in [(0x03, Some(6)), (0x02, Some(6)), (0x05, Some(6)), (0x07, Some(6)), (0x03, None)] {
+        for (last, last_val) in [("AFTER", "keep-after"), ("REMARKS", "keep-remarks")] {
+            let fields = [F::Text("NAME"), F::Short("STATUS", flag, &DEFAULT_STATUS), F::Text(last)];
+            let rows = vec![vec![V::Text(Some("alpha")), V::Short(status_val), V::Text(Some(last_val))]];
+            let (t, x) = table(0, &fields, &rows);
+            let (ds, report) = read_table("rules", &t, &x, None, None).unwrap().unwrap();
+            assert_eq!(report.skipped, 0, "flag={flag:#x} last={last}: {report:?}");
+            let names: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["NAME", "STATUS", last], "flag={flag:#x}");
+            let expected_status = status_val.map_or(Value::Null, |v| Value::Int(i64::from(v)));
+            assert_eq!(
+                ds.features[0].attrs,
+                vec![Value::Text("alpha".into()), expected_status, Value::Text(last_val.into())],
+                "flag={flag:#x} last={last}"
+            );
+        }
+    }
+
+    // Same for a Text field with a default value, with and without the editable flag (0x04).
+    for flag in [0x03, 0x02, 0x05, 0x07] {
+        for (last, last_val) in [("AFTER", "after-text"), ("REMARKS", "remarks-text")] {
+            let fields = [F::TextDefault("NAME", flag, b"default-name"), F::Text(last)];
+            let rows = vec![vec![V::Text(Some("beta")), V::Text(Some(last_val))]];
+            let (t, x) = table(0, &fields, &rows);
+            let (ds, report) = read_table("text_defaults", &t, &x, None, None).unwrap().unwrap();
+            assert_eq!(report.skipped, 0, "flag={flag:#x} last={last}: {report:?}");
+            let names: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["NAME", last], "flag={flag:#x}");
+            assert_eq!(ds.features[0].attrs, vec![Value::Text("beta".into()), Value::Text(last_val.into())], "flag={flag:#x} last={last}");
+        }
+    }
+}
+
 /// Writes a mixed File Geodatabase fixture at `dir` with `Roads` (row 2), `int8` (row 3) +
 /// its four `fras_*_int8` storage tables (rows 4–7), `dem` (row 8) + `fras_bnd_dem` (row 9),
 /// and an unrelated `fras_notes` table (row 10).
@@ -1657,4 +1765,483 @@ pub(crate) fn write_mixed_raster_fixture(dir: &std::path::Path) {
     for (name, bytes) in files {
         std::fs::write(dir.join(name), bytes).unwrap();
     }
+}
+
+/// A geodatabase of `n` one-row attribute tables, `t000`, `t001`, …, in catalog order, then the
+/// tables of `after`.
+fn many_tables_then(n: usize, after: Vec<(&'static str, (Vec<u8>, Vec<u8>))>) -> Vec<(String, Vec<u8>)> {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| (0..MAX_TABLES + 8).map(|i| format!("t{i:03}")).collect());
+    assert!(n <= NAMES.len());
+    let tables = NAMES
+        .iter()
+        .take(n)
+        .map(|name| (name.as_str(), table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]])))
+        .chain(after)
+        .collect();
+    geodatabase(tables)
+}
+
+fn many_tables(n: usize) -> Vec<(String, Vec<u8>)> {
+    many_tables_then(n, Vec::new())
+}
+
+fn read_many(files: &[(String, Vec<u8>)], layer: Option<&str>) -> Read {
+    read("many", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), layer).unwrap()
+}
+
+fn own(names: &[&str]) -> Vec<OwnTable> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| OwnTable { row: i as u64 + 2, name: n.to_string(), compressed: false, raster: false, name_unreadable: 0 })
+        .collect()
+}
+
+/// The tables past the limit are counted and named, the first five, as a loss; none at the limit.
+/// Failed before the change: they were cut without a word (#4585).
+#[test]
+fn tables_past_the_limit_are_counted_and_named() {
+    let names: Vec<String> = (0..MAX_TABLES + 8).map(|i| format!("t{i:03}")).collect();
+    let with = |n: usize| own(&names.iter().take(n).map(String::as_str).collect::<Vec<_>>());
+    let cut = |n: usize, done: &str| {
+        let mut tables = with(n);
+        let said = cut_to_limit("many", &mut tables, done).map(|(count, note)| (count, note.loss, note.text));
+        assert_eq!(tables.len(), n.min(MAX_TABLES));
+        assert_eq!(tables.last().map(|t| t.name.as_str()), names.get(n.min(MAX_TABLES) - 1).map(String::as_str));
+        said
+    };
+    assert_eq!(cut(MAX_TABLES, "read"), None);
+    let over = Some(crate::loss::LossCode::DroppedOverLimit);
+    assert_eq!(cut(MAX_TABLES + 1, "read"), Some((1, over, "many: 1 dataset past the first 512 isn't read: t512".into())));
+    assert_eq!(cut(MAX_TABLES + 2, "listed"), Some((2, over, "many: 2 datasets past the first 512 aren't listed: t512 and t513".into())));
+    assert_eq!(
+        cut(MAX_TABLES + 8, "read"),
+        Some((8, over, "many: 8 datasets past the first 512 aren't read: t512, t513, t514, t515, t516 and 3 more".into()))
+    );
+    // A name's control characters are written as escapes, as in every notice.
+    let mut tables = with(MAX_TABLES);
+    tables.extend(own(&["roads\n\u{1b}[31mFAKE"]));
+    let (_, note) = cut_to_limit("many", &mut tables, "read").unwrap();
+    assert_eq!(note.text, "many: 1 dataset past the first 512 isn't read: roads\\u{a}\\u{1b}[31mFAKE");
+}
+
+/// A geodatabase of more tables than the limit reads the first 512 and says the rest; one named in
+/// `layer` is read wherever it is in the catalog. Failed before the change: 512 read and nothing
+/// said, and `"layer": "t515"` gave "no layer 't515'" (#4585).
+#[test]
+fn a_geodatabase_past_the_table_limit_says_the_rest_and_finds_one_by_name() {
+    let files = many_tables(MAX_TABLES + 8);
+    let all = read_many(&files, None);
+    assert_eq!(all.layers.len(), MAX_TABLES);
+    assert!(all.unread.is_empty(), "{:?}", all.unread);
+    let notes: Vec<_> = all.notes.iter().map(|n| (n.loss, n.text.as_str())).collect();
+    assert_eq!(
+        notes,
+        [(
+            Some(crate::loss::LossCode::DroppedOverLimit),
+            "many: 8 datasets past the first 512 aren't read: t512, t513, t514, t515, t516 and 3 more"
+        )]
+    );
+    let picked = read_many(&files, Some("T515"));
+    assert_eq!(picked.layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(), ["t515"]);
+    assert!(picked.notes.is_empty() && picked.unread.is_empty());
+    // None of the first 512 readable (their files gone): the error says the rest weren't tried.
+    let catalog_only: Vec<_> = many_tables(MAX_TABLES + 1).into_iter().filter(|(n, _)| n.starts_with("a00000001.")).collect();
+    let err = read("many", &|name: &str| Ok(catalog_only.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unsupported file type: many: t000: its files a00000002.gdbtable and a00000002.gdbtablx are missing; many: 1 dataset past the first 512 isn't read: t512"
+    );
+    // At the limit, nothing is said.
+    let at = read_many(&many_tables(MAX_TABLES), None);
+    assert_eq!(at.layers.len(), MAX_TABLES);
+    assert!(at.notes.is_empty(), "{:?}", at.notes);
+}
+
+/// Listing a geodatabase folder past the limit counts and says those left out, and a raster dataset
+/// past it is still found by name. Failed before the change: 512 listed, nothing counted, and
+/// "no raster dataset 'dem'" (#4585).
+#[test]
+fn listing_a_geodatabase_past_the_table_limit_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("many.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    // 514 tables, then a raster dataset, `dem`, the 515th (its storage table isn't listed).
+    let raster =
+        vec![("dem", table(0, &[F::Oid, F::Raster("RASTER")], &[])), ("fras_bnd_dem", table(0, &[F::Oid, F::Int("band_id")], &[]))];
+    for (name, bytes) in many_tables_then(MAX_TABLES + 2, raster) {
+        std::fs::write(gdb.join(name), bytes).unwrap();
+    }
+    let listing = list(&gdb).unwrap();
+    assert_eq!(listing.entries.len(), MAX_TABLES);
+    assert_eq!(
+        listing.past_limit.map(|(count, n)| (count, n.loss, n.text)),
+        Some((
+            3,
+            Some(crate::loss::LossCode::DroppedOverLimit),
+            "many: 3 datasets past the first 512 aren't listed: t512, t513 and dem".into()
+        ))
+    );
+    assert_eq!(names(&gdb).len(), MAX_TABLES);
+    // A raster dataset past the limit is still found by name, by itself or by its storage table.
+    for named in ["dem", "fras_bnd_DEM"] {
+        let files = raster_files(&gdb, Some(named)).unwrap();
+        assert_eq!((files.name.as_str(), files.files.len()), ("dem", 4), "{named}");
+    }
+    assert_eq!(read_dir(&gdb, Some("dem")).unwrap().rasters, ["dem"]);
+}
+
+/// A table whose file isn't a regular file (a folder here; a named pipe on Unix below) is refused
+/// before it is opened, by name, apart from the tables GDAL may read. Failed before the change: a
+/// folder gave the system's read error, and a named pipe waited for a writer (#4585).
+#[test]
+fn a_table_file_that_isnt_a_regular_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("odd.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    for (name, bytes) in many_tables(2) {
+        if name != "a00000002.gdbtable" {
+            std::fs::write(gdb.join(name), bytes).unwrap();
+        }
+    }
+    std::fs::create_dir(gdb.join("a00000002.gdbtable")).unwrap();
+    let read = read_dir(&gdb, None).unwrap();
+    assert_eq!(read.layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(), ["t001"]);
+    assert!(read.unread.is_empty(), "{:?}", read.unread);
+    assert_eq!(read.refused, [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+    // Asked for alone, it is refused the same, not turned into an error its caller would hand
+    // to GDAL.
+    let alone = read_dir(&gdb, Some("t000")).unwrap();
+    assert!(alone.layers.is_empty() && alone.unread.is_empty());
+    assert_eq!(alone.refused, read.refused);
+    // GDAL isn't given that folder either, nor one whose catalog is such a file (which isn't a
+    // geodatabase to the native reader); another folder inside it is no table file.
+    assert_eq!(special_file(&gdb).as_deref(), Some("its file a00000002.gdbtable isn't a regular file"));
+    std::fs::remove_dir(gdb.join("a00000002.gdbtable")).unwrap();
+    std::fs::create_dir(gdb.join("notes")).unwrap();
+    assert_eq!(special_file(&gdb), None);
+    std::fs::remove_file(gdb.join("a00000001.gdbtable")).unwrap();
+    std::fs::create_dir(gdb.join("a00000001.gdbtable")).unwrap();
+    assert!(!is_geodatabase(&gdb));
+    assert_eq!(special_file(&gdb).as_deref(), Some("its file a00000001.gdbtable isn't a regular file"));
+}
+
+/// A named pipe in place of a table's file is refused without waiting for a writer (#4585).
+#[cfg(unix)]
+#[test]
+fn a_table_file_that_is_a_named_pipe_is_refused_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("pipe.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    for (name, bytes) in many_tables(2) {
+        if name != "a00000002.gdbtable" {
+            std::fs::write(gdb.join(name), bytes).unwrap();
+        }
+    }
+    assert!(std::process::Command::new("mkfifo").arg(gdb.join("a00000002.gdbtable")).status().unwrap().success());
+    // GDAL isn't given the folder either (its open would wait on the pipe), nor a `.gdb` path
+    // that is itself a pipe.
+    assert_eq!(special_file(&gdb).as_deref(), Some("its file a00000002.gdbtable isn't a regular file"));
+    let piped = dir.path().join("piped.gdb");
+    assert!(std::process::Command::new("mkfifo").arg(&piped).status().unwrap().success());
+    assert_eq!(special_file(&piped).as_deref(), Some("its file piped.gdb isn't a regular file"));
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = done.send(read_dir(&gdb, None).map(|r| r.refused).map_err(|e| e.to_string()));
+        })
+        .unwrap();
+    // test-wait: a read that opened the pipe would never finish; the deadline makes that a failure, not a hang.
+    let refused = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("reading a named pipe must not wait on it");
+    assert_eq!(refused.unwrap(), [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+}
+
+/// Item definitions the catalog lists but that can't be read are said, with what follows from it;
+/// the tables are still read. Definitions refused as not a regular file keep the unread tables from
+/// GDAL too, and a refused catalog index is an error [`refuses`] knows. Failed before the change:
+/// they were dropped without a word, or the refusal was the system's read error (#4585).
+#[test]
+fn item_definitions_that_cant_be_read_are_said() {
+    // t000 (row 2) readable, t001 (row 3) without its files, GDB_Items (row 4) refused.
+    let files: Vec<_> = many_tables_then(2, vec![("GDB_Items", table(0, &[F::Oid, F::Text("Name"), F::Text("Definition")], &[]))])
+        .into_iter()
+        .filter(|(n, _)| !n.starts_with("a00000003."))
+        .collect();
+    let refusing = |refused: &'static str| {
+        let files = files.clone();
+        move |name: &str| {
+            if name.starts_with(refused) {
+                return Err(DataError::Format(not_regular(name)));
+            }
+            Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()))
+        }
+    };
+    let without = read("many", &refusing("a00000004."), None).unwrap();
+    assert_eq!(without.layers.len(), 1);
+    let notes: Vec<_> = without.notes.iter().map(|n| (n.loss, n.text.as_str())).collect();
+    assert_eq!(
+        notes,
+        [(
+            None,
+            "many: its item definitions (GDB_Items) couldn't be read: its file a00000004.gdbtable isn't a regular file; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
+        )]
+    );
+    assert!(without.unread.is_empty(), "{:?}", without.unread);
+    assert_eq!(
+        without.refused,
+        [(
+            "t001".to_string(),
+            "its files a00000003.gdbtable and a00000003.gdbtablx are missing; GDAL isn't tried: its file a00000004.gdbtable isn't a regular file".to_string()
+        )]
+    );
+    // Readable definitions say nothing, and the table without its files is left for GDAL.
+    let plain = read_many(&files, None);
+    assert!(plain.notes.is_empty() && plain.refused.is_empty());
+    assert_eq!(plain.unread.len(), 1);
+    // Definitions that don't parse, or lack the fields that hold them, are said the same.
+    let with_items = |(t, x): (Vec<u8>, Vec<u8>)| -> Vec<String> {
+        let swapped: Vec<_> = files
+            .iter()
+            .map(|(n, b)| match n.as_str() {
+                "a00000004.gdbtable" => (n.clone(), t.clone()),
+                "a00000004.gdbtablx" => (n.clone(), x.clone()),
+                _ => (n.clone(), b.clone()),
+            })
+            .collect();
+        read_many(&swapped, None).notes.into_iter().map(|n| n.text).collect()
+    };
+    let (_, index) = table(0, &[F::Oid], &[]);
+    let junk = with_items((b"junk".to_vec(), index));
+    assert!(
+        junk.len() == 1 && junk[0].starts_with("many: its item definitions (GDB_Items) couldn't be read: its table doesn't parse: "),
+        "{junk:?}"
+    );
+    assert_eq!(
+        with_items(table(0, &[F::Oid, F::Text("Name")], &[])),
+        [
+            "many: its item definitions (GDB_Items) couldn't be read: it lacks its Name or Definition field; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
+        ]
+    );
+    // A refused catalog index is an error its callers keep from GDAL; another error isn't one.
+    let err = read("many", &refusing("a00000001.gdbtablx"), None).unwrap_err();
+    assert_eq!(err.to_string(), "its file a00000001.gdbtablx isn't a regular file");
+    assert!(refuses(&err));
+    assert!(!refuses(&DataError::Format("its file a00000002.gdbtable is missing".into())));
+}
+
+/// When no table can be read, the error shows the first one's name as notices do, its control
+/// characters escaped. Failed before the change: a line break and an ESC reached the error (#4585).
+#[test]
+fn the_error_of_an_unreadable_geodatabase_escapes_the_table_name() {
+    let mut files = geodatabase(vec![("roads\n\u{1b}[31mFAKE", table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]))]);
+    files.retain(|(n, _)| n != "a00000002.gdbtable");
+    let err = read("ctrl", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).unwrap_err();
+    assert_eq!(err.to_string(), "unsupported file type: ctrl: roads\\u{a}\\u{1b}[31mFAKE: its file a00000002.gdbtable is missing");
+}
+
+/// A network dataset's internal tables are left out only beside a network dataset, by their own
+/// names: a table `GDB_Items` defines, or one in another feature dataset, is kept (#4514).
+#[test]
+fn network_internal_tables_are_hidden_only_beside_a_network() {
+    const NETWORK: &str = "{7771fc7d-a38b-4fd3-8225-639d17e9a131}";
+    let row = |name: &'static str, path: &'static str, kind: &'static str, definition: &'static str| {
+        vec![V::Text(Some(name)), V::Text(Some(path)), V::Text(Some(kind)), V::Text(Some(definition))]
+    };
+    let text = |name| (name, table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]));
+    let names = ["Kept", "n_1_props", "N_2_Props", "N_x_Props", "N_1_Other", "ND_1_DirtyAreas", "nd_2_dirtyobjects"];
+    let gdb = |network: bool| {
+        let mut items = vec![
+            // Registered, so the user's own.
+            row("N_2_Props", "\\N_2_Props", "", "<DETableInfo/>"),
+            row("ND_1_DirtyAreas", "\\Other\\ND_1_DirtyAreas", "", "<DEFeatureClassInfo/>"),
+            row("nd_2_dirtyobjects", "\\Roads\\nd_2_dirtyobjects", "", "<DETableInfo/>"),
+        ];
+        if network {
+            items.push(row("Roads_ND", "\\ROADS\\Roads_ND", NETWORK, "<DENetworkDataset/>"));
+        }
+        let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+        let mut tables = vec![("GDB_Items", table(0, &fields, &items))];
+        tables.extend(names.into_iter().map(text));
+        let files = geodatabase(tables);
+        read("test", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).unwrap()
+    };
+    let read_names = |r: &Read| r.layers.iter().map(|(ds, _)| ds.name.clone()).collect::<Vec<_>>();
+
+    let without = gdb(false);
+    assert_eq!(read_names(&without), names);
+    assert!(without.notes.is_empty(), "{:?}", without.notes);
+
+    let with = gdb(true);
+    assert_eq!(read_names(&with), ["Kept", "N_2_Props", "N_x_Props", "N_1_Other", "ND_1_DirtyAreas"]);
+    assert_eq!(with.feature_datasets, [("ND_1_DirtyAreas".to_string(), "Other".to_string())]);
+    let notes: Vec<_> = with.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(notes, ["test: 2 internal tables of its network datasets aren't added; open one by its name with \"layer\""]);
+
+    for (path, dataset) in [("", None), ("\\", None), ("\\a", None), ("\\a\\b", Some("a")), ("\\a\\b\\c", None)] {
+        assert_eq!(feature_dataset(path).as_deref(), dataset, "{path:?}");
+    }
+}
+
+/// A feature dataset `GDB_Items` defines is an item even with nothing listed in it, and one that
+/// has something is listed once (#4514).
+#[test]
+fn a_feature_dataset_with_nothing_listed_is_still_an_item() {
+    let row = |name: &'static str, path: &'static str, definition: &'static str| {
+        vec![V::Text(Some(name)), V::Text(Some(path)), V::Text(Some("")), V::Text(Some(definition))]
+    };
+    let items = [
+        row("Empty", "\\Empty", "<DEFeatureDataset/>"),
+        row("Transport", "\\Transport", "<typens:DEFeatureDataset/>"),
+        row("roads", "\\Transport\\roads", "<DETableInfo/>"),
+    ];
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let roads = table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]);
+    let dir = tempfile::tempdir().unwrap();
+    for (file, bytes) in geodatabase(vec![("GDB_Items", table(0, &fields, &items)), ("roads", roads)]) {
+        std::fs::write(dir.path().join(file), bytes).unwrap();
+    }
+    let listed = list(dir.path()).unwrap();
+    let items: Vec<_> = listed.items.iter().map(|i| (i.name.as_str(), i.kind, i.dataset.as_deref())).collect();
+    assert_eq!(items, [("Transport", "featureDataset", None), ("Empty", "featureDataset", None), ("roads", "table", Some("Transport"))]);
+}
+
+/// A network's internal table read another way than [`read`] (through GDAL) is said as one (#4514).
+#[test]
+fn a_network_table_read_another_way_is_still_said() {
+    let text = || table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]);
+    let network =
+        vec![V::Text(Some("Net")), V::Text(Some("\\Roads\\Net")), V::Text(Some(NETWORK_DATASET)), V::Text(Some("<DENetworkDataset/>"))];
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("net.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    for (file, bytes) in geodatabase(vec![("GDB_Items", table(0, &fields, &[network])), ("N_1_Desc", text()), ("roads", text())]) {
+        std::fs::write(gdb.join(file), bytes).unwrap();
+    }
+    let note = internal_table_note(&gdb, "n_1_desc").map(|n| n.text);
+    assert_eq!(note.as_deref(), Some("net: N_1_Desc is an internal table of a network dataset"));
+    assert!(internal_table_note(&gdb, "roads").is_none());
+}
+
+/// The feature dataset of a class in a geodatabase GDAL writes (3.6 or later) is read from its
+/// item definitions.
+#[test]
+fn gdal_feature_dataset_is_read() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("fd.gdb");
+    let gdb_s = gdb.display().to_string();
+    let csv = |name: &str, wkt: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("id,WKT\n1,\"{wkt}\"\n")).unwrap();
+        path.display().to_string()
+    };
+    let (a, b) = (csv("a.csv", "POINT (0 0)"), csv("b.csv", "LINESTRING (0 0,1 1)"));
+    let run = |args: &[&str]| {
+        let ok = std::process::Command::new("ogr2ogr").args(args).status().is_ok_and(|s| s.success());
+        assert!(ok, "ogr2ogr {args:?}");
+    };
+    let common = ["-a_srs", "EPSG:4326", "-oo", "GEOM_POSSIBLE_NAMES=WKT"];
+    let mut first = vec!["-f", "OpenFileGDB", &gdb_s, &a, "-nln", "root_points", "-nlt", "POINT"];
+    first.extend(common);
+    run(&first);
+    let mut second = vec!["-f", "OpenFileGDB", "-update", &gdb_s, &b, "-nln", "inside_lines", "-nlt", "LINESTRING"];
+    second.extend(common);
+    second.extend(["-lco", "FEATURE_DATASET=Transport"]);
+    run(&second);
+    let listed = list(&gdb).unwrap();
+    let items: Vec<_> = listed.items.iter().map(|i| (i.name.as_str(), i.kind, i.dataset.as_deref())).collect();
+    assert_eq!(
+        items,
+        [("Transport", "featureDataset", None), ("root_points", "featureClass", None), ("inside_lines", "featureClass", Some("Transport"))]
+    );
+    let read = read_dir(&gdb, None).unwrap();
+    assert_eq!(read.feature_datasets, [("inside_lines".to_string(), "Transport".to_string())]);
+}
+
+/// Looking for network tables stays linear however many rows the catalog and `GDB_Items` repeat,
+/// as a damaged or crafted row index can (#4514); the generous wall-clock bound guards against a
+/// quadratic regression without flaking on loaded debug runners.
+#[test]
+fn network_tables_are_found_quickly_however_many_rows_name_them() {
+    let row = |name: &'static str, path: &'static str, kind: &'static str| {
+        vec![V::Text(Some(name)), V::Text(Some(path)), V::Text(Some(kind)), V::Text(Some("<DETableInfo/>"))]
+    };
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let items: Vec<Vec<V>> = (0..20_000)
+        .map(|_| row("ND_1_DirtyAreas", "\\Other\\ND_1_DirtyAreas", ""))
+        .chain([row("Net", "\\Roads\\Net", NETWORK_DATASET)])
+        .collect();
+    let (items_t, items_x) = table(0, &fields, &items);
+    let names = ["GDB_SystemCatalog", "GDB_Items"]
+        .into_iter()
+        .chain(std::iter::repeat_n("ND_1_DirtyAreas", 10_000))
+        .chain(std::iter::repeat_n("N_1_Desc", 10_000));
+    let catalog: Vec<Vec<V>> = names.map(|n| vec![V::Text(Some(n)), V::Int(Some(0))]).collect();
+    let (t, x) = table(0, &[F::Oid, F::Text("Name"), F::Int("FileFormat")], &catalog);
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, bytes: &[u8]| std::fs::write(dir.path().join(file), bytes).unwrap();
+    write("a00000001.gdbtable", &t);
+    write("a00000001.gdbtablx", &x);
+    write("a00000002.gdbtable", &items_t);
+    write("a00000002.gdbtablx", &items_x);
+    let start = std::time::Instant::now();
+    let listed = list(dir.path()).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+    // N_1_Desc is the network's; ND_1_DirtyAreas, in another dataset, isn't.
+    assert_eq!(listed.internal.len(), 10_000);
+    assert_eq!(listed.entries.len(), MAX_TABLES);
+}
+
+/// Non-layer catalog items (empty feature datasets, network datasets, topologies) past `MAX_TABLES`
+/// are counted and reported with `DroppedOverLimit`; within the limit, nothing is reported (#4514).
+#[test]
+fn catalog_items_past_the_limit_are_counted_and_said() {
+    let fields = [F::Oid, F::Text("Name"), F::Text("Path"), F::Text("Type"), F::Text("Definition")];
+    let make_gdb = |count: usize| {
+        let rows: Vec<Vec<V>> = (0..count)
+            .map(|_| vec![V::Text(Some("Topo")), V::Text(Some("\\Topo")), V::Text(Some("")), V::Text(Some("<DETopology/>"))])
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let gdb = dir.path().join("many.gdb");
+        std::fs::create_dir(&gdb).unwrap();
+        for (file, bytes) in geodatabase(vec![("GDB_Items", table(0, &fields, &rows))]) {
+            std::fs::write(gdb.join(file), bytes).unwrap();
+        }
+        (dir, gdb)
+    };
+
+    let (_clean_dir, clean_gdb) = make_gdb(MAX_TABLES);
+    let clean = list(&clean_gdb).unwrap();
+    assert_eq!(clean.items.len(), MAX_TABLES);
+    assert!(clean.items_past_limit.is_none());
+
+    let (_over_dir, over_gdb) = make_gdb(MAX_TABLES + 3);
+    let over = list(&over_gdb).unwrap();
+    assert_eq!(over.items.len(), MAX_TABLES);
+    let (cut, note) = over.items_past_limit.expect("items past limit must be reported");
+    assert_eq!(cut, 3);
+    assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedOverLimit));
+    assert!(note.text.contains("3 catalog items past the first 512"), "{}", note.text);
+
+    // Distinct empty feature datasets past `MAX_TABLES` are also counted and reported.
+    let empty_items: Vec<Item> = (0..MAX_TABLES + 2)
+        .map(|i| Item {
+            name: format!("DS_{i:04}"),
+            wkid: None,
+            measures: None,
+            root: "DEFeatureDataset".to_string(),
+            dataset: None,
+            network: false,
+        })
+        .collect();
+    let lookup = Lookup::new(&empty_items);
+    let (kept, past) = catalog_items("many", &[], &empty_items, &lookup);
+    assert_eq!(kept.len(), MAX_TABLES);
+    let (cut, note) = past.expect("empty feature datasets past limit must be reported");
+    assert_eq!(cut, 2);
+    assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedOverLimit));
+    assert!(note.text.contains("DS_0512") && note.text.contains("DS_0513"), "{}", note.text);
 }

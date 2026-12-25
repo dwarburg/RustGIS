@@ -549,8 +549,8 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     let geojson = br##"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"color":"#ff0000"}}]}"##.to_vec();
     let emb_id = 9101u64;
     let zarr_id = 9102u64;
-    s.downloaded.push((emb_id, geojson));
-    s.downloaded.push((zarr_id, vec![1, 2, 3, 4]));
+    s.downloaded.push((emb_id, geojson.into()));
+    s.downloaded.push((zarr_id, vec![1, 2, 3, 4].into()));
     let trend_id = crate::cmd::cube::land(&mut s, Vec::new(), 4);
     let sql_id = 9103u64;
     let sql_out = rustgis_data::source::duckdb::Output::default();
@@ -618,11 +618,11 @@ fn web_map_and_locator_notify_when_feature_limit_is_reached() {
             rows.reserve(count);
         });
         for i in 0..count {
-            ds.features.push_row(Feature {
-                id: i as u64 + 1,
-                geometry: Some(Geometry::Point(Coord::new(0.0, 0.0))),
-                attrs: vec![AttrValue::Text("p".into())],
-            });
+            ds.features.push_row(Feature::new(
+                i as u64 + 1,
+                Some(Geometry::Point(Coord::new(0.0, 0.0))),
+                vec![AttrValue::Text("p".into())],
+            ));
         }
         let mut s = Session::new(Project::default());
         s.map_mut().add_layer(Layer::new(1, ds));
@@ -665,7 +665,7 @@ fn web_map_and_locator_notify_when_feature_limit_is_reached() {
     let places = &mut big.map_mut().layers[0].dataset;
     let nan = Some(Geometry::Point(Coord::new(f64::NAN, 1.0)));
     for (id, geometry) in [(300_001, None), (300_002, Some(Geometry::MultiPoint(Vec::new()))), (300_003, nan)] {
-        places.features.push_row(Feature { id, geometry, attrs: vec![AttrValue::Text("p".into())] });
+        places.features.push_row(Feature::new(id, geometry, vec![AttrValue::Text("p".into())]));
     }
     let mark = big.notice_mark();
     big.run("share.locator", &json!({"layer": "Places", "path": dir.join("big.rgisloc").display().to_string()})).unwrap();
@@ -820,7 +820,7 @@ fn web_map_past_the_feature_limit_still_refuses_a_layer_it_cannot_place() {
     use rustgis_geom::Coord;
     use rustgis_map::Layer;
 
-    let point = |id: u64| Feature { id, geometry: Some(Geometry::Point(Coord::new(0.0, 0.0))), attrs: vec![AttrValue::Text("p".into())] };
+    let point = |id: u64| Feature::new(id, Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![AttrValue::Text("p".into())]);
     let mut big = Dataset::new("Many", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
     big.features.edit_rows(|rows| {
         rows.reserve(200_001);
@@ -847,4 +847,20 @@ fn web_map_past_the_feature_limit_still_refuses_a_layer_it_cannot_place() {
     assert!(err.contains("Unplaceable"), "{err}");
     assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("feature limit")), "{:?}", s.notices_since(mark));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_reach_never_widens_forbidden_and_hold_restricts_it() {
+    use crate::render::rustgis_tiles::{address::Reach, cache};
+
+    let mut s = Session::new(Project::default());
+    let prev = s.receiving(Some(Reach::Forbidden));
+    assert_eq!(s.file_reach(&json!({"path": "/tmp/a.rgis"})), Reach::Forbidden);
+    assert_eq!(s.file_reach(&json!({"text": "{}"})), Reach::Forbidden);
+    s.receiving(prev);
+
+    let url = "http://10.254.253.252/forbidden-hold-regression.tif";
+    let named = crate::received::hold([url], Reach::Forbidden);
+    named.say(&mut s, "test file");
+    assert_eq!(cache::ceiling_for(url), Reach::Public);
 }

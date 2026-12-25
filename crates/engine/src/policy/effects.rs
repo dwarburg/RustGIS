@@ -68,49 +68,20 @@ pub(super) fn declared(spec: &CommandSpec, params: &Value) -> Effects {
     if spec.mutates {
         effects = effects.with(Effect::Edits);
     }
-    if spec.id == "map.body" && params.get("basemap").and_then(Value::as_bool) != Some(false) {
-        effects = effects.with(Effect::Network);
-    }
-    if spec.id == "cube.open" && crate::cmd::cube_catalog::opens_zarr(params) {
-        effects = effects.with(Effect::Files).with(Effect::Network);
-    }
-    // A publication layout writes its coverage grid where it is asked to (#1379).
-    if spec.id == "layout.publication" && params.get("coverage").is_some_and(|v| !v.is_null()) {
-        effects = effects.with(Effect::Files);
-    }
-    // Changing the favourite or saved publication-layout arrangements mutates app-wide preferences.
-    if spec.id == "layout.arrangement" && ["save", "remove", "favourite"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
-        effects = effects.with(Effect::Reserved);
-    }
-    // Saving or removing a relief preset changes app-wide preferences, as layout.arrangement does.
-    if spec.id == "raster.saveReliefPreset" && ["save", "remove"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
-        effects = effects.with(Effect::Reserved);
-    }
-    if spec.id == "map.addTiles" {
-        effects = effects.union(crate::cmd::tiles::add_reach(params));
-    }
-    if spec.id == "map.setTiles" && crate::cmd::tiles::sets_legend(params) {
-        effects = effects.with(Effect::Network);
-    }
-    if spec.id == "layer.addDataBytes" && crate::cmd::raster::bytes_is_jpeg2000(params) {
-        effects = effects.with(Effect::Files);
-    }
-    if spec.id == "s3.list" {
-        effects = effects.union(crate::cmd::s3::declared_reach(params));
+    if let Some(extra) = spec.param_effects {
+        effects = effects.union(extra(params));
     }
     let params = crate::cmd::items::layer_name_left_out(spec.id, params);
-    // These owners read an explicit null path as no output file. Keep the existing narrow
-    // in-memory raster contract, including rasterization, without ignoring any other place.
-    let params =
-        if matches!(spec.id, "raster.georeference" | "raster.project" | "raster.rasterize") && params.get("path") == Some(&Value::Null) {
-            let mut given = params.into_owned();
-            if let Some(o) = given.as_object_mut() {
-                o.remove("path");
-            }
-            std::borrow::Cow::Owned(given)
-        } else {
-            params
-        };
+    // Commands declaring `null_path_in_memory` read an explicit null path as no output file.
+    let params = if spec.null_path_in_memory && params.get("path") == Some(&Value::Null) {
+        let mut given = params.into_owned();
+        if let Some(o) = given.as_object_mut() {
+            o.remove("path");
+        }
+        std::borrow::Cow::Owned(given)
+    } else {
+        params
+    };
     if !effects.contains(Effect::Network) && crate::cmd::items::names_place(&params, PLACE_KEYS, 0) {
         effects = effects.with(Effect::Files);
     }
@@ -180,6 +151,14 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
                     effects.with(if crate::render::rustgis_tiles::cog::is_local_file(path) { Effect::Files } else { Effect::Network });
             }
         }
+    }
+    // A named copy of a fitted scan is made from the scan's file (a `keepSource` declares its read by its parameters).
+    if spec.id == "raster.georeference"
+        && crate::cmd::imagery::is_named_copy(params)
+        && let Ok(name) = crate::cmd::imagery::raster_name(s.map(), params)
+        && s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.georef.is_some())
+    {
+        effects = effects.with(Effect::Files);
     }
     if spec.id == "raster.spectral"
         && let Ok(name) = crate::cmd::imagery::raster_name(s.map(), params)
@@ -349,5 +328,27 @@ mod identify_tests {
         s.active_layer = None;
         let reach = super::command(&s.input_context(), s.registry.get("identify").unwrap(), &json!({"lon":10.025,"lat":45.995}), None);
         assert!(reach.contains(Effect::Files));
+    }
+    #[test]
+    fn a_named_copy_of_a_fitted_scan_reads_its_file() {
+        use crate::cmd::InputSource;
+        use crate::policy::Effect;
+        let mut s = point_session();
+        let id = s.map().layer_by_name("pixel").unwrap().id;
+        let copy = json!({"layer": "pixel", "transform": "affine", "points": [], "name": "copy"});
+        let reach = |s: &crate::Session, p: &serde_json::Value| {
+            super::command(&s.input_context(), s.registry.get("raster.georeference").unwrap(), p, None)
+        };
+        assert!(!reach(&s, &copy).contains(Effect::Files), "a scan never fitted is copied from its pixels");
+        s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef = Some(json!({}));
+        assert!(reach(&s, &copy).contains(Effect::Files), "a fitted one is copied from its file");
+        let mut p = copy.clone();
+        p["transform"] = serde_json::Value::Null;
+        assert!(!reach(&s, &p).contains(Effect::Files), "a null transform is not given: the call is refused");
+        for blank in [json!(""), json!("  "), json!(5)] {
+            let mut p = copy.clone();
+            p["name"] = blank;
+            assert!(!reach(&s, &p).contains(Effect::Files));
+        }
     }
 }
